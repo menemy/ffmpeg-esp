@@ -1,0 +1,11 @@
+0001-esp-idf-port.patch
+0002-h264-scalar-and-shared-dispatch.patch
+0003-h264-riscv-pie.patch
+0004-hevc-riscv-pie.patch
+0005-vp9-riscv-pie.patch
+0006-mpeg2-riscv-pie.patch
+0007-s31-psram-decoder-tables.patch
+0008-h264-s31-preset.patch
+0009-h264-s3.patch
+0010-vp8-vp9-mpeg-s3-hooks.patch
+0011-h264-p4-fast-paths.patch

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set(FFMPEG_ESP_FIXTURES "${CMAKE_CURRENT_LIST_DIR}")
+function(idf_component_register)
+endfunction()
+function(target_include_directories)
+endfunction()
+function(target_compile_definitions)
+endfunction()
+function(add_dependencies)
+endfunction()
+include("${CMAKE_CURRENT_LIST_DIR}/idf/main/CMakeLists.txt")

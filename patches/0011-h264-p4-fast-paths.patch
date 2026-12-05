@@ -1,0 +1,326 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/esp-idf/riscv_pie/flat_luma.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++// If p0 == q0 and p1 == q1, the middle-pixel adjustment is zero.
++// A zero tc0 leaves p1 and q1 alone. For positive tc0, equality of all
++// six input taps also makes both outer-pixel adjustments zero.
++#ifdef BENCH_FF_LUMA_MIRROR_WORD
++static inline uint32_t bench_luma_unaligned_word(const uint8_t *p)
++{
++    uint32_t value;
++    __builtin_memcpy(&value, p, sizeof(value));
++    return value;
++}
++#endif
++
++static inline int bench_luma_flat_h(const uint8_t *pix, ptrdiff_t stride, const int8_t tc[4])
++{
++    for (int group = 0; group < 4; ++group) {
++        if (tc[group] < 0) {
++            pix += 4 * stride;
++            continue;
++        }
++#ifdef BENCH_FF_LUMA_MIRROR_WORD
++        if (tc[group] == 0) {
++            for (int i = 0; i < 4; ++i, pix += stride) {
++                uint32_t middle = bench_luma_unaligned_word(pix - 2);
++                if (middle != __builtin_bswap32(middle))
++                    return 0;
++            }
++        } else {
++            for (int i = 0; i < 4; ++i, pix += stride) {
++                // Equal overlapping words give ABABAB. A mirrored first
++                // word then requires A == B, so all six taps are equal.
++                uint32_t left = bench_luma_unaligned_word(pix - 3);
++                uint32_t right = bench_luma_unaligned_word(pix - 1);
++                if (left != right || left != __builtin_bswap32(left))
++                    return 0;
++            }
++        }
++#else
++        for (int i = 0; i < 4; ++i, pix += stride) {
++            int p0 = pix[-1], p1 = pix[-2];
++            if (p0 != pix[0] || p1 != pix[1])
++                return 0;
++            if (tc[group] && (p1 != p0 || pix[-3] != p0 || pix[2] != p0))
++                return 0;
++        }
++#endif
++    }
++    return 1;
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/fullpel.c
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "simd.h"
++#include <string.h>
++
++void bench_pie_copy16(uint8_t *, const uint8_t *, ptrdiff_t, int);
++void bench_pie_copy8(uint8_t *, const uint8_t *, ptrdiff_t, int);
++
++#ifdef BENCH_FF_PIE_COPY_MB
++void bench_pie_copy420_rows(uint8_t *, uint8_t *, uint8_t *, const uint8_t *,
++                            const uint8_t *, const uint8_t *, ptrdiff_t, ptrdiff_t);
++
++bool bench_pie_copy_mb420(uint8_t *y, uint8_t *u, uint8_t *v,
++                          const uint8_t *ry, const uint8_t *ru, const uint8_t *rv,
++                          ptrdiff_t y_stride, ptrdiff_t uv_stride)
++{
++    if ((((uintptr_t)y | (uintptr_t)ry | y_stride) & 15) ||
++        (((uintptr_t)u | (uintptr_t)v | (uintptr_t)ru | (uintptr_t)rv | uv_stride) & 7) ||
++        !bench_pie_wide_ram(y) || !bench_pie_wide_ram(u) || !bench_pie_wide_ram(v) ||
++        !bench_pie_wide_ram(ry) || !bench_pie_wide_ram(ru) || !bench_pie_wide_ram(rv))
++        return false;
++#ifdef BENCH_FF_PIE_MODEL
++    for (int i = 0; i < 16; i++)
++        memmove(y + i * y_stride, ry + i * y_stride, 16);
++    for (int i = 0; i < 8; i++) {
++        memmove(u + i * uv_stride, ru + i * uv_stride, 8);
++        memmove(v + i * uv_stride, rv + i * uv_stride, 8);
++    }
++#else
++    bench_pie_copy420_rows(y, u, v, ry, ru, rv, y_stride, uv_stride);
++#endif
++    return true;
++}
++#endif
++
++#ifdef BENCH_FF_FULLPEL_PUT_WORDS
++// Keep each four-byte read immediately before its write, as in the fallback.
++// The two call sites supply constant widths so the word loop can be unrolled.
++static inline __attribute__((always_inline)) void put_word_rows(
++    uint8_t *dst, const uint8_t *src, ptrdiff_t stride, int width, int height)
++{
++    for (int y = 0; y < height; y++, src += stride, dst += stride) {
++        #pragma GCC unroll 4
++        for (int x = 0; x < width; x += 4) {
++            uint32_t word;
++            memcpy(&word, src + x, sizeof(word));
++            memcpy(dst + x, &word, sizeof(word));
++        }
++    }
++}
++#endif
++
++void bench_pie_fullpel(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
++                       int width, int height, bool avg)
++{
++    if (height <= 0) return;
++#ifndef BENCH_FF_PIE_MODEL
++    if (!avg && width >= 8 && !(((uintptr_t)dst | (uintptr_t)src | stride) & (width-1)) &&
++        bench_pie_wide_ram(dst) && bench_pie_wide_ram(src)) {
++        if (width == 16) bench_pie_copy16(dst, src, stride, height);
++        else bench_pie_copy8(dst, src, stride, height);
++        return;
++    }
++#endif
++#ifdef BENCH_FF_FULLPEL_PUT_WORDS
++    if (!avg && (width == 8 || width == 16)) {
++        if (width == 16)
++            put_word_rows(dst, src, stride, 16, height);
++        else
++            put_word_rows(dst, src, stride, 8, height);
++        return;
++    }
++#endif
++    for (int y = 0; y < height; ++y, src += stride, dst += stride) {
++        for (int x = 0; x < width; x += 4) {
++            uint32_t a;
++            memcpy(&a, src+x, sizeof(a));
++            if (avg) {
++                uint32_t b;
++                memcpy(&b, dst+x, sizeof(b));
++                // Independent rounded averages, with no carry between byte lanes.
++                a = (a | b) - (((a ^ b) >> 1) & UINT32_C(0x7f7f7f7f));
++            }
++            memcpy(dst+x, &a, sizeof(a));
++        }
++    }
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/fullpel_copy.S
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++/* Exact-width rows. The caller checks alignment and the P4 memory region. */
++    .text
++    .macro row_copy width, load, store
++    .align 2
++    .global bench_pie_copy\width
++    .type bench_pie_copy\width, @function
++bench_pie_copy\width:
++1:  \load q0, a1, a2
++    \store q0, a0, a2
++    addi a3, a3, -1
++    bnez a3, 1b
++    ret
++    .size bench_pie_copy\width, .-bench_pie_copy\width
++    .endm
++    row_copy 16, esp.vld.128.xp, esp.vst.128.xp
++    row_copy 8, esp.vld.l.64.xp, esp.vst.l.64.xp
++
++#ifdef BENCH_FF_PIE_COPY_MB
++    .align 2
++    .global bench_pie_copy420_rows
++    .type bench_pie_copy420_rows,@function
++bench_pie_copy420_rows:
++    mv t3, a6
++    mv t4, a7
++    li t5, 8
++1:  esp.vld.128.xp q0, a3, t3
++    esp.vld.128.xp q1, a3, t3
++    esp.vld.l.64.xp q2, a4, t4
++    esp.vld.l.64.xp q3, a5, t4
++    esp.vst.128.xp q0, a0, t3
++    esp.vst.128.xp q1, a0, t3
++    esp.vst.l.64.xp q2, a1, t4
++    esp.vst.l.64.xp q3, a2, t4
++    addi t5, t5, -1
++    bnez t5, 1b
++    ret
++    .size bench_pie_copy420_rows, .-bench_pie_copy420_rows
++#endif
+--- a/libavcodec/h264_mb.c
++++ b/libavcodec/h264_mb.c
+@@ -505,6 +505,7 @@ static av_always_inline void prefetch_motion(const H264Context *h, H264SliceCont
+                                              int list, int pixel_shift,
+                                              int chroma_idc)
+ {
++#ifndef BENCH_FF_NOOP_PREFETCH
+     /* fetch pixels for estimated mv 4 macroblocks ahead
+      * optimized for 64byte cache lines */
+     const int refn = sl->ref_cache[list][scan8[0]];
+@@ -524,6 +525,7 @@ static av_always_inline void prefetch_motion(const H264Context *h, H264SliceCont
+             h->vdsp.prefetch(src[1] + off, src[2] - src[1], 2);
+         }
+     }
++#endif
+ }
+ 
+ static av_always_inline void xchg_mb_border(const H264Context *h, H264SliceContext *sl,
+--- a/libavcodec/h264_mb_template.c
++++ b/libavcodec/h264_mb_template.c
+@@ -61,8 +61,10 @@ static av_noinline void FUNC(hl_decode_mb)(const H264Context *h, H264SliceContex
+     dest_cb = h->cur_pic.f->data[1] +  (mb_x << PIXEL_SHIFT) * 8 + mb_y * sl->uvlinesize * block_h;
+     dest_cr = h->cur_pic.f->data[2] +  (mb_x << PIXEL_SHIFT) * 8 + mb_y * sl->uvlinesize * block_h;
+ 
++#ifndef BENCH_FF_NOOP_PREFETCH
+     h->vdsp.prefetch(dest_y  + (sl->mb_x & 3) * 4 * sl->linesize   + (64 << PIXEL_SHIFT), sl->linesize,       4);
+     h->vdsp.prefetch(dest_cb + (sl->mb_x & 7)     * sl->uvlinesize + (64 << PIXEL_SHIFT), dest_cr - dest_cb, 2);
++#endif
+ 
+     h->list_counts[mb_xy] = sl->list_count;
+ 
+@@ -273,8 +275,10 @@ static av_noinline void FUNC(hl_decode_mb_444)(const H264Context *h, H264SliceCo
+     for (p = 0; p < plane_count; p++) {
+         dest[p] = h->cur_pic.f->data[p] +
+                   ((mb_x << PIXEL_SHIFT) + mb_y * sl->linesize) * 16;
++#ifndef BENCH_FF_NOOP_PREFETCH
+         h->vdsp.prefetch(dest[p] + (sl->mb_x & 3) * 4 * sl->linesize + (64 << PIXEL_SHIFT),
+                          sl->linesize, 4);
++#endif
+     }
+ 
+     h->list_counts[mb_xy] = sl->list_count;
+--- a/libavcodec/h264_mc_template.c
++++ b/libavcodec/h264_mc_template.c
+@@ -21,6 +21,9 @@
+  */
+ 
+ #include "h264dec.h"
++#ifdef BENCH_FF_PIE_COPY_MB
++#include "riscv_pie/simd.h"
++#endif
+ 
+ #undef MCFUNC
+ 
+@@ -82,6 +85,24 @@ static void MCFUNC(hl_motion)(const H264Context *h, H264SliceContext *sl,
+ 
+     if (HAVE_THREADS && (h->avctx->active_thread_type & FF_THREAD_FRAME))
+         await_references(h, sl);
++
++#if defined(BENCH_FF_PIE_COPY_MB) && SIMPLE && BITS == 8 && CHROMA_IDC == 1
++    // A stationary, unweighted P prediction reads exactly the colocated MB.
++    // Keep reference progress synchronization above the copy.
++    if (IS_16X16(mb_type) && sl->list_count == 1 && IS_DIR(mb_type, 0, 0) &&
++        !sl->pwt.use_weight && h->ps.sps->chroma_format_idc == 1 &&
++        !MB_FIELD(sl) && !FIELD_PICTURE(h) && !FRAME_MBAFF(h) &&
++        !(CONFIG_GRAY && (h->flags & AV_CODEC_FLAG_GRAY)) &&
++        !sl->mv_cache[0][scan8[0]][0] && !sl->mv_cache[0][scan8[0]][1]) {
++        const H264Ref *ref = &sl->ref_list[0][sl->ref_cache[0][scan8[0]]];
++        const ptrdiff_t ys = sl->mb_linesize, cs = sl->mb_uvlinesize;
++        const ptrdiff_t yo = 16 * (sl->mb_y * ys + sl->mb_x);
++        const ptrdiff_t co = 8 * (sl->mb_y * cs + sl->mb_x);
++        if (bench_pie_copy_mb420(dest_y, dest_cb, dest_cr, ref->data[0] + yo,
++                                 ref->data[1] + co, ref->data[2] + co, ys, cs))
++            return;
++    }
++#endif
+     if (USES_LIST(mb_type, 0))
+         prefetch_motion(h, sl, 0, PIXEL_SHIFT, CHROMA_IDC);
+ 
+--- a/libavcodec/h264dsp_template.c
++++ b/libavcodec/h264dsp_template.c
+@@ -27,6 +27,10 @@
+  */
+ 
+ #include "bit_depth_template.c"
++
++#if defined(BENCH_FF_PIE_FLAT_H) && BIT_DEPTH == 8
++#include "riscv_pie/flat_luma.h"
++#endif
+ #undef S3_HOT_8
+ #if BIT_DEPTH == 8 && defined(FFMPEG_ESP_S3_H264)
+ #define S3_HOT_8 __attribute__((section(".iram1")))
+@@ -130,6 +134,13 @@ static av_always_inline av_flatten void FUNCC(h264_loop_filter_luma)(uint8_t *p_
+             const int q1 = pix[1*xstride];
+             const int q2 = pix[2*xstride];
+ 
++#if defined(BENCH_FF_LUMA_SKIP_LANES) && BIT_DEPTH == 8
++            if (xstride == 1 && inner_iters == 4 && p0 == q0 && p1 == q1 &&
++                (!tc_orig || (p1 == p0 && p2 == p0 && q2 == p0))) {
++                pix += ystride;
++                continue;
++            }
++#endif
+             if( FFABS( p0 - q0 ) < alpha &&
+                 FFABS( p1 - p0 ) < beta &&
+                 FFABS( q1 - q0 ) < beta ) {
+@@ -148,7 +159,16 @@ static av_always_inline av_flatten void FUNCC(h264_loop_filter_luma)(uint8_t *p_
+                     tc++;
+                 }
+ 
++#if defined(BENCH_FF_LUMA_SKIP_LANES) && BIT_DEPTH == 8
++                i_delta = (q0 - p0) * 4 + p1 - q1 + 4;
++                if (xstride == 1 && inner_iters == 4 && ((unsigned)i_delta < 8 || !tc)) {
++                    pix += ystride;
++                    continue;
++                }
++                i_delta = av_clip(i_delta >> 3, -tc, tc);
++#else
+                 i_delta = av_clip( (((q0 - p0 ) * 4) + (p1 - q1) + 4) >> 3, -tc, tc );
++#endif
+                 pix[-xstride] = av_clip_pixel( p0 + i_delta );    /* p0' */
+                 pix[0]        = av_clip_pixel( q0 - i_delta );    /* q0' */
+             }
+@@ -162,6 +182,10 @@ static S3_HOT_8 void FUNCC(h264_v_loop_filter_luma)(uint8_t *pix, ptrdiff_t stri
+ }
+ static S3_HOT_8 void FUNCC(h264_h_loop_filter_luma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
++#if defined(BENCH_FF_PIE_FLAT_H) && BIT_DEPTH == 8
++    if (!alpha || !beta || bench_luma_flat_h(pix, stride, tc0))
++        return;
++#endif
+     FUNCC(h264_loop_filter_luma)(pix, sizeof(pixel), stride, 4, alpha, beta, tc0);
+ }
+ static void FUNCC(h264_h_loop_filter_luma_mbaff)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)

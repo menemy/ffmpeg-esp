@@ -1,0 +1,610 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/esp-idf/mpeg2_pie/buffers.c
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "riscv_pie/simd.h"
++
++#if defined(__riscv) && !CONFIG_IDF_TARGET_ESP32P4
++#error "MPEG-2 PIE requires the ESP32-P4 address map"
++#endif
++
++// Compile against IDF's address map. The external FFmpeg build uses its own flags.
++bool bench_mpeg2_pie_buffers(const void *dst, const void *src)
++{
++    return bench_pie_wide_ram(dst) && bench_pie_wide_ram(src);
++}
++
++#if (defined(BENCH_FF_MPEG2_VERTICAL_PUT) && BENCH_FF_MPEG2_VERTICAL_PUT) || \
++    (defined(BENCH_FF_MPEG2_VERTICAL_AVG) && BENCH_FF_MPEG2_VERTICAL_AVG)
++static bool vertical_range(uintptr_t start, uintptr_t bytes)
++{
++#if CONFIG_IDF_TARGET_ESP32P4
++    if (start >= SOC_DRAM_LOW && start < SOC_DRAM_HIGH)
++        return bytes <= SOC_DRAM_HIGH - start;
++    if (start >= SOC_EXTRAM_LOW && start < SOC_EXTRAM_HIGH)
++        return bytes <= SOC_EXTRAM_HIGH - start;
++    return false;
++#else
++    return bytes - 1 <= UINTPTR_MAX - start;
++#endif
++}
++
++bool bench_mpeg2_vertical_buffers(const void *dst, const void *src, ptrdiff_t stride,
++                                  int height, unsigned width)
++{
++    uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
++    if (height < 1 || height > 16 || stride < (ptrdiff_t)width ||
++        (uintptr_t)stride > (UINTPTR_MAX - width) / 16 ||
++        ((s | d | (uintptr_t)stride) & (width - 1)))
++        return false;
++    // Retaining the next source row is valid only for disjoint footprints.
++    uintptr_t dest_len = (height - 1) * (uintptr_t)stride + width;
++    uintptr_t src_len = dest_len + stride;
++    if (d >= s ? d - s < src_len : s - d < dest_len)
++        return false;
++    return vertical_range(s, src_len) && vertical_range(d, dest_len);
++}
++#endif
+--- /dev/null
++++ b/esp-idf/mpeg2_pie/clear.c
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "riscv_pie/simd.h"
++
++#if CONFIG_IDF_TARGET_ESP32S31
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#endif
++
++void bench_mpeg2_zero_blocks(int16_t *block, int count);
++
++static bool wide_blocks(int16_t *block, int count)
++{
++#if CONFIG_IDF_TARGET_ESP32S31
++    // A single 128-byte block can use the scalar clear without an affinity query.
++    if (count == 1) return false;
++    // Slice workers are pinned, but FFmpeg can also clear blocks on its caller.
++    // An unpinned task could migrate just after a core-ID-only check.
++#if CONFIG_FREERTOS_SMP
++    if (vTaskCoreAffinityGet(xTaskGetCurrentTaskHandle()) != (1U << 1)) return false;
++#else
++    if (xTaskGetCoreID(NULL) != 1) return false;
++#endif
++    if (xPortGetCoreID() != 1) return false;
++#endif
++    return !((uintptr_t)block & 15) && bench_pie_wide_ram(block) &&
++           bench_pie_wide_ram((uint8_t *)block + count * 128 - 1);
++}
++
++int bench_mpeg2_clear_coefficients(int16_t *block, int count)
++{
++    // BlockDSP passes one or six contiguous 8x8 coefficient blocks.
++    if (!wide_blocks(block, count))
++        return 0;
++    bench_mpeg2_zero_blocks(block, count);
++    return 1;
++}
++
++#ifdef BENCH_FF_MPEG2_CLEAR_CODED
++void bench_mpeg2_zero_coded(int16_t *blocks, unsigned mask);
++
++int bench_mpeg2_clear_coded_pie(int16_t *blocks, unsigned mask)
++{
++    if (!wide_blocks(blocks, 6))
++        return 0;
++    bench_mpeg2_zero_coded(blocks, mask);
++    return 1;
++}
++#endif
+--- /dev/null
++++ b/esp-idf/mpeg2_pie/clear_blocks.S
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++    .macro CLEAR_BLOCK addr
++    .rept 8
++    esp.vst.128.ip q0, \addr, 16
++    .endr
++    .endm
++    .text
++    .balign 4
++    .global bench_mpeg2_zero_blocks
++    .type bench_mpeg2_zero_blocks, @function
++bench_mpeg2_zero_blocks:
++    esp.zero.q q0
++1:
++    CLEAR_BLOCK a0
++    addi a1, a1, -1
++    bnez a1, 1b
++    ret
++    .size bench_mpeg2_zero_blocks, .-bench_mpeg2_zero_blocks
++
++#ifdef BENCH_FF_MPEG2_CLEAR_CODED
++    .balign 4
++    .global bench_mpeg2_zero_coded
++    .type bench_mpeg2_zero_coded, @function
++bench_mpeg2_zero_coded:
++    /* Bit zero is block five. The caller supplies a nonempty six-bit mask. */
++    addi a0, a0, 640
++    esp.zero.q q0
++1:
++    ctz t0, a1
++    slli t0, t0, 7
++    sub a2, a0, t0
++    CLEAR_BLOCK a2
++    addi t1, a1, -1
++    and a1, a1, t1
++    bnez a1, 1b
++    ret
++    .size bench_mpeg2_zero_coded, .-bench_mpeg2_zero_coded
++#endif
+--- /dev/null
++++ b/esp-idf/mpeg2_pie/idct.c
+@@ -0,0 +1,30 @@
++/*
++ * Dispatch the ESP32-P4 simple IDCT on supported buffers.
++ * Copyright (c) 2026 Maksim Nagaev
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#include "riscv_pie/simd.h"
++
++extern const int16_t bench_mpeg2_simple_weights[144];
++int bench_mpeg2_simple_kernel(uint8_t *, ptrdiff_t, int16_t *, int,
++                              int16_t *, const int16_t *);
++
++int bench_ff_mpeg2_idct(uint8_t *dst, ptrdiff_t stride, int16_t *block, int add)
++{
++    _Alignas(16) int16_t tmp[72];
++    const int16_t *weights = bench_mpeg2_simple_weights;
++    if (((uintptr_t)block & 15) || (((uintptr_t)dst | (uintptr_t)stride) & 7) ||
++        !stride || !bench_pie_wide_ram(block) || !bench_pie_wide_ram(block + 63) ||
++        !bench_pie_wide_ram(tmp) || !bench_pie_wide_ram(tmp + 71) ||
++        !bench_pie_wide_ram(weights) || !bench_pie_wide_ram(weights + 143))
++        return 0;
++
++    /* Aligned 8-byte rows cannot straddle an aligned bank boundary. */
++    for (int y = 0; y < 8; ++y) {
++        uint8_t *row = dst + y * (int64_t)stride;
++        if (!bench_pie_wide_ram(row) || (uintptr_t)row - (uintptr_t)block < 128)
++            return 0;
++    }
++    return bench_mpeg2_simple_kernel(dst, stride, block, add, tmp, weights);
++}
+--- /dev/null
++++ b/esp-idf/mpeg2_pie/vertical.S
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++    .text
++    .align 2
++
++/* ceil((a+b)/2) per unsigned byte. Mask the carry from adjacent lanes
++ * after the 32-bit shift. dst, tmp and both inputs must be distinct. */
++    .macro rounded dst, tmp, top, bottom
++    esp.orq     \dst, \top, \bottom
++    esp.xorq    \tmp, \top, \bottom
++    esp.vsr.u32 \tmp, \tmp
++    esp.andq    \tmp, \tmp, q7
++    esp.vsub.u8 \dst, \dst, \tmp
++    .endm
++
++    .macro row load, store, read, top, bottom, avg
++    \load \bottom, a1, a2
++    rounded q2, q3, \top, \bottom
++    .if \avg
++    \read q4, a0, 0
++    rounded q5, q3, q2, q4
++    \store q5, a0, a2
++    .else
++    \store q2, a0, a2
++    .endif
++    addi a3, a3, -1
++    .endm
++
++    .macro rows load, store, read, avg
++    \load q0, a1, a2
++1:  row \load, \store, \read, q0, q1, \avg
++    beqz a3, 2f
++    row \load, \store, \read, q1, q0, \avg
++    bnez a3, 1b
++2:  ret
++    .endm
++
++/* a0=dst, a1=src, a2=stride, a3=positive rows, a4=8 or 16 pixels. */
++    .macro vertical name, avg
++    .align 2
++    .global \name
++    .type \name,@function
++\name:
++    la t3, .Lmask
++    esp.vldbc.8.ip q7, t3, 0
++    li t3, 1
++    esp.movx.w.sar t3
++    li t3, 8
++    beq a4, t3, 3f
++    rows esp.vld.128.xp, esp.vst.128.xp, esp.vld.128.ip, \avg
++3:  rows esp.vld.l.64.xp, esp.vst.l.64.xp, esp.vld.l.64.ip, \avg
++    .size \name, .-\name
++    .endm
++
++#if defined(BENCH_FF_MPEG2_VERTICAL_PUT) && BENCH_FF_MPEG2_VERTICAL_PUT
++    vertical bench_mpeg2_put_y2, 0
++#endif
++#if defined(BENCH_FF_MPEG2_VERTICAL_AVG) && BENCH_FF_MPEG2_VERTICAL_AVG
++    vertical bench_mpeg2_avg_y2, 1
++#endif
++
++    .section .rodata
++    .balign 16
++.Lmask:
++    .byte 127
+--- a/libavcodec/blockdsp.c
++++ b/libavcodec/blockdsp.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * This file is part of FFmpeg.
+  *
+@@ -23,13 +24,25 @@
+ #include "libavutil/attributes.h"
+ #include "blockdsp.h"
+ 
++#ifdef BENCH_FF_MPEG2_CLEAR_PIE
++int bench_mpeg2_clear_coefficients(int16_t *block, int count);
++#endif
++
+ static void clear_block_c(int16_t *block)
+ {
++#ifdef BENCH_FF_MPEG2_CLEAR_PIE
++    if (bench_mpeg2_clear_coefficients(block, 1))
++        return;
++#endif
+     memset(block, 0, sizeof(int16_t) * 64);
+ }
+ 
+ static void clear_blocks_c(int16_t *blocks)
+ {
++#ifdef BENCH_FF_MPEG2_CLEAR_PIE
++    if (bench_mpeg2_clear_coefficients(blocks, 6))
++        return;
++#endif
+     memset(blocks, 0, sizeof(int16_t) * 6 * 64);
+ }
+ 
+--- a/libavcodec/hpeldsp.c
++++ b/libavcodec/hpeldsp.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * Half-pel DSP functions.
+  * Copyright (c) 2000, 2001 Fabrice Bellard
+@@ -331,9 +332,67 @@ CALL_2X_PIXELS(OPNAME ## _no_rnd_pixels16_xy2_8_c,                      \
+ #define avg_no_rnd_pixels16_8_c avg_pixels16_8_c
+ PIXOP2(avg, op_avg)
+ PIXOP2(put, op_put)
++#if defined(BENCH_FF_MPEG2_VERTICAL_PUT) || defined(BENCH_FF_MPEG2_VERTICAL_AVG)
++#include <stdbool.h>
++bool bench_mpeg2_vertical_buffers(const void *dst, const void *src, ptrdiff_t stride,
++                                  int height, unsigned width);
++void bench_mpeg2_put_y2(uint8_t *, const uint8_t *, ptrdiff_t, int, int);
++void bench_mpeg2_avg_y2(uint8_t *, const uint8_t *, ptrdiff_t, int, int);
++
++#define MPEG2_VERTICAL(op, width)                                            \
++static void op ## _pie_y2_ ## width(uint8_t *dst, const uint8_t *src,        \
++                                     ptrdiff_t stride, int height)           \
++{                                                                            \
++    if (bench_mpeg2_vertical_buffers(dst, src, stride, height, width))       \
++        bench_mpeg2_ ## op ## _y2(dst, src, stride, height, width);          \
++    else                                                                     \
++        op ## _pixels ## width ## _y2_8_c(dst, src, stride, height);         \
++}
++#ifdef BENCH_FF_MPEG2_VERTICAL_PUT
++MPEG2_VERTICAL(put, 16)
++MPEG2_VERTICAL(put, 8)
++#endif
++#ifdef BENCH_FF_MPEG2_VERTICAL_AVG
++MPEG2_VERTICAL(avg, 16)
++MPEG2_VERTICAL(avg, 8)
++#endif
++#undef MPEG2_VERTICAL
++#endif
++
+ #undef op_avg
+ #undef op_put
+ 
++#ifdef BENCH_FF_MPEG2_PIE_FULLPEL
++#include <stdbool.h>
++
++bool bench_mpeg2_pie_buffers(const void *dst, const void *src);
++void bench_pie_copy16(uint8_t *, const uint8_t *, ptrdiff_t, int);
++void bench_pie_copy8(uint8_t *, const uint8_t *, ptrdiff_t, int);
++void bench_pie_pixels(uint8_t *, const uint8_t *, ptrdiff_t, ptrdiff_t, int, int, int);
++
++// Use P4's exact-width loads on aligned planar references and its rounded
++// unsigned averages on a second prediction. Keep the generic kernel otherwise.
++#define MPEG2_PIE_FULLPEL(op, width, avg)                                      \
++static void op ## _pie ## width(uint8_t *dst, const uint8_t *src,              \
++                                ptrdiff_t stride, int height)                  \
++{                                                                              \
++    if (height > 0 && !(((uintptr_t)dst | (uintptr_t)src | stride) & (width-1)) &&\
++        bench_mpeg2_pie_buffers(dst, src)) {                                   \
++        if (avg)                                                               \
++            bench_pie_pixels(dst, src, stride, stride, width, height, 1);      \
++        else                                                                   \
++            bench_pie_copy ## width(dst, src, stride, height);                 \
++    } else {                                                                   \
++        op ## _pixels ## width ## _8_c(dst, src, stride, height);              \
++    }                                                                          \
++}
++MPEG2_PIE_FULLPEL(put, 16, 0)
++MPEG2_PIE_FULLPEL(put, 8, 0)
++MPEG2_PIE_FULLPEL(avg, 16, 1)
++MPEG2_PIE_FULLPEL(avg, 8, 1)
++#undef MPEG2_PIE_FULLPEL
++#endif
++
+ av_cold void ff_hpeldsp_init(HpelDSPContext *c, int flags)
+ {
+ #define hpel_funcs(prefix, idx, num) \
+@@ -354,6 +413,15 @@ av_cold void ff_hpeldsp_init(HpelDSPContext *c, int flags)
+     hpel_funcs(avg, [3],  2);
+     hpel_funcs(avg_no_rnd,, 16);
+ 
++#ifdef BENCH_FF_MPEG2_VERTICAL_PUT
++    c->put_pixels_tab[0][2] = put_pie_y2_16;
++    c->put_pixels_tab[1][2] = put_pie_y2_8;
++#endif
++#ifdef BENCH_FF_MPEG2_VERTICAL_AVG
++    c->avg_pixels_tab[0][2] = avg_pie_y2_16;
++    c->avg_pixels_tab[1][2] = avg_pie_y2_8;
++#endif
++
+ #if ARCH_AARCH64
+     ff_hpeldsp_init_aarch64(c, flags);
+ #elif ARCH_ARM
+@@ -367,4 +435,10 @@ av_cold void ff_hpeldsp_init(HpelDSPContext *c, int flags)
+ #elif ARCH_LOONGARCH64
+     ff_hpeldsp_init_loongarch(c, flags);
+ #endif
++#ifdef BENCH_FF_MPEG2_PIE_FULLPEL
++    c->put_pixels_tab[0][0] = put_pie16;
++    c->put_pixels_tab[1][0] = put_pie8;
++    c->avg_pixels_tab[0][0] = avg_pie16;
++    c->avg_pixels_tab[1][0] = avg_pie8;
++#endif
+ }
+--- /dev/null
++++ b/libavcodec/mpeg12_p4_startcode.h
+@@ -0,0 +1,51 @@
++/*
++ * Start-code search for a fresh MPEG-2 packet cursor.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * Copyright (c) 2026 Maksim Nagaev
++ */
++#ifndef AVCODEC_MPEG12_P4_STARTCODE_H
++#define AVCODEC_MPEG12_P4_STARTCODE_H
++
++static inline const uint8_t *p4_find_start_code(const uint8_t *start,
++                                                 const uint8_t *end,
++                                                 uint32_t *state)
++{
++    const uint8_t *p, *stop;
++    if (end - start < 4)
++        return avpriv_find_start_code(start, end, state);
++
++    p = start + 2;
++    stop = end - 1;
++    // All three possible 00 00 01 prefixes ending at p, p+1 or p+2
++    // include p[0]. A byte greater than one rules out the entire group.
++    while (stop - p >= 24) {
++        int i;
++#pragma GCC unroll 8
++        for (i = 0; i < 24; i += 3)
++            if (p[i] <= 1)
++                break;
++        p += i;
++        if (i == 24)
++            continue;
++        if (p[0]) {
++            if (!(p[-2] | p[-1]))
++                goto found;
++        } else if (p[1] == 1 && !p[-1]) {
++            p++;
++            goto found;
++        } else if (!p[1] && p[2] == 1) {
++            p += 2;
++            goto found;
++        }
++        p += 3;
++    }
++    for (; p < stop; p++)
++        if (*p == 1 && !(p[-2] | p[-1]))
++            goto found;
++    *state = AV_RB32(end - 4);
++    return end;
++found:
++    *state = 0x100U | p[1];
++    return p + 2;
++}
++#endif
+--- a/libavcodec/mpeg12dec.c
++++ b/libavcodec/mpeg12dec.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * MPEG-1/2 decoder
+  * Copyright (c) 2000, 2001 Fabrice Bellard
+@@ -33,6 +34,9 @@
+ 
+ #include "libavutil/attributes.h"
+ #include "libavutil/imgutils.h"
++#ifdef BENCH_FF_MPEG2_CLEAR_CODED
++#include "libavutil/intmath.h"
++#endif
+ #include "libavutil/internal.h"
+ #include "libavutil/mem_internal.h"
+ #include "libavutil/reverse.h"
+@@ -402,6 +406,31 @@ static inline int get_dmv(Mpeg12SliceContext *const s)
+ #define MT_16X8  2
+ #define MT_DMV   3
+ 
++#ifdef BENCH_FF_MPEG2_CLEAR_CODED
++#ifdef BENCH_FF_MPEG2_CLEAR_PIE
++int bench_mpeg2_clear_coded_pie(int16_t *blocks, unsigned mask);
++#endif
++
++static inline void p4_clear_inter_blocks(Mpeg12SliceContext *s, int count, int cbp)
++{
++    /* Uncoded MPEG-2 inter blocks get last_index = -1 and reconstruction
++     * never reads them. Keep the bulk clear for other formats and invalid CBP. */
++    if (s->c.codec_id == AV_CODEC_ID_MPEG2VIDEO && count == 6 && cbp > 0 && cbp < 63) {
++#ifdef BENCH_FF_MPEG2_CLEAR_PIE
++        if (bench_mpeg2_clear_coded_pie(s->block[0], cbp))
++            return;
++#endif
++        /* Four separate scalar callbacks already cost more than a bulk clear. */
++        if (av_popcount(cbp) <= 3) {
++            for (unsigned bits = cbp; bits; bits &= bits - 1)
++                s->c.bdsp.clear_block(s->block[5 - ff_ctz(bits)]);
++            return;
++        }
++    }
++    s->c.bdsp.clear_blocks(s->block[0]);
++}
++#endif
++
+ static int mpeg_decode_mb(Mpeg12SliceContext *const s, int *mb_skip_run)
+ {
+     int i, j, k, cbp, val, mb_type, motion_type;
+@@ -716,9 +745,14 @@ static int mpeg_decode_mb(Mpeg12SliceContext *const s, int *mb_skip_run)
+         s->c.mb_intra = 0;
+         s->last_dc[0] = s->last_dc[1] = s->last_dc[2] = 128 << s->c.intra_dc_precision;
+         if (HAS_CBP(mb_type)) {
++#ifndef BENCH_FF_MPEG2_CLEAR_CODED
+             s->c.bdsp.clear_blocks(s->block[0]);
++#endif
+ 
+             cbp = get_vlc2(&s->gb, ff_mb_pat_vlc, MB_PAT_VLC_BITS, 1);
++#ifdef BENCH_FF_MPEG2_CLEAR_CODED
++            p4_clear_inter_blocks(s, mb_block_count, cbp);
++#endif
+             if (mb_block_count > 6) {
+                 cbp *= 1 << mb_block_count - 6;
+                 cbp |= get_bits(&s->gb, mb_block_count - 6);
+@@ -1424,7 +1458,7 @@ static int mpeg_decode_slice(Mpeg12SliceContext *const s, int mb_y,
+ 
+     if (avctx->hwaccel) {
+         const uint8_t *buf_end, *buf_start = *buf - 4; /* include start_code */
+-        int start_code = -1;
++        uint32_t start_code = UINT32_MAX;
+         buf_end = avpriv_find_start_code(buf_start + 2, *buf + buf_size, &start_code);
+         if (buf_end < *buf + buf_size)
+             buf_end -= 4;
+@@ -2233,6 +2267,10 @@ static void mpeg12_execute_slice_threads(AVCodecContext *avctx,
+     }
+ }
+ 
++#ifdef BENCH_FF_MPEG2_SLICE_SCAN
++#include "mpeg12_p4_startcode.h"
++#endif
++
+ static int decode_chunks(AVCodecContext *avctx, AVFrame *picture,
+                          int *got_output, const uint8_t *buf, int buf_size)
+ {
+@@ -2243,11 +2281,18 @@ static int decode_chunks(AVCodecContext *avctx, AVFrame *picture,
+     int ret, input_size;
+     int last_code = 0, skip_frame = 0;
+     int picture_start_code_seen = 0;
++#ifdef BENCH_FF_MPEG2_SLICE_BALANCE
++    int bytes_per_row = 0, previous_row = -1;
++#endif
+ 
+     for (;;) {
+         /* find next start code */
+         uint32_t start_code = -1;
++#ifdef BENCH_FF_MPEG2_SLICE_SCAN
++        buf_ptr = p4_find_start_code(buf_ptr, buf_end, &start_code);
++#else
+         buf_ptr = avpriv_find_start_code(buf_ptr, buf_end, &start_code);
++#endif
+         if (start_code > 0x1ff) {
+             if (!skip_frame) {
+                 mpeg12_execute_slice_threads(avctx, s);
+@@ -2513,6 +2558,23 @@ static int decode_chunks(AVCodecContext *avctx, AVFrame *picture,
+                     int threshold = (s2->mb_height * s->slice_count +
+                                      s2->slice_context_count / 2) /
+                                     s2->slice_context_count;
++#ifdef BENCH_FF_MPEG2_SLICE_BALANCE
++                    if (!s->slice_count) {
++                        bytes_per_row = !field_pic && !mb_y && s2->mb_height >= 4 &&
++                                        s2->slice_context_count == 2 &&
++                                        s2->codec_id == AV_CODEC_ID_MPEG2VIDEO
++                                      ? input_size / s2->mb_height : 0;
++                    } else if (bytes_per_row && s->slice_count == 1 && mb_y < s2->mb_height) {
++                        // Equal weight for consumed bytes and completed rows. Cap the
++                        // split at a quarter and three quarters of the picture.
++                        int quarter = (s2->mb_height + 3) / 4;
++                        int split = mb_y != previous_row && mb_y >= quarter &&
++                                    (input_size <= mb_y * bytes_per_row ||
++                                     mb_y >= s2->mb_height - quarter);
++                        threshold = split ? mb_y : s2->mb_height;
++                    }
++                    previous_row = mb_y;
++#endif
+                     if (threshold <= mb_y) {
+                         Mpeg12SliceContext *const thread_context = s2->mpeg12_contexts[s->slice_count];
+ 
+--- a/libavcodec/simple_idct.c
++++ b/libavcodec/simple_idct.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * Simple IDCT
+  *
+@@ -29,6 +30,10 @@
+ #include "mathops.h"
+ #include "simple_idct.h"
+ 
++#ifdef BENCH_FF_MPEG2_PIE_IDCT
++int bench_ff_mpeg2_idct(uint8_t *dst, ptrdiff_t stride, int16_t *block, int add);
++#endif
++
+ #define IN_IDCT_DEPTH 16
+ 
+ #define BIT_DEPTH 8
+--- a/libavcodec/simple_idct_template.c
++++ b/libavcodec/simple_idct_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * Simple IDCT
+  *
+@@ -342,6 +343,11 @@ void FUNC6(ff_simple_idct_put)(uint8_t *dest_, ptrdiff_t line_size, int16_t *blo
+     pixel *dest = (pixel *)dest_;
+     int i;
+ 
++#if defined(BENCH_FF_MPEG2_PIE_IDCT) && BIT_DEPTH == 8 && IN_IDCT_DEPTH == 16
++    if (bench_ff_mpeg2_idct(dest_, line_size, block, 0))
++        return;
++#endif
++
+     line_size /= sizeof(pixel);
+ 
+     for (i = 0; i < 8; i++)
+@@ -357,6 +363,11 @@ void FUNC6(ff_simple_idct_add)(uint8_t *dest_, ptrdiff_t line_size, int16_t *blo
+     pixel *dest = (pixel *)dest_;
+     int i;
+ 
++#if defined(BENCH_FF_MPEG2_PIE_IDCT) && BIT_DEPTH == 8 && IN_IDCT_DEPTH == 16
++    if (bench_ff_mpeg2_idct(dest_, line_size, block, 1))
++        return;
++#endif
++
+     line_size /= sizeof(pixel);
+ 
+     for (i = 0; i < 8; i++)

@@ -1,0 +1,1645 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/esp-idf/riscv_pie/chroma.c
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "libavcodec/h264chroma.h"
++#include "simd.h"
++#include <string.h>
++#ifdef BENCH_FF_PIE_CHROMA_TAP_ROWS
++#include "tap_rows.h"
++#endif
++
++typedef uint8_t ChromaRow[16];
++#ifndef BENCH_FF_PIE_MODEL
++void bench_pie_bilinear(uint8_t *, const ChromaRow *, ptrdiff_t, int, int, int,
++                        const int8_t *, int);
++#else
++static void bench_pie_bilinear(uint8_t *d, const ChromaRow *rows, ptrdiff_t stride, int h,
++                               int w, int avg, const int8_t *k, int next)
++{
++    for (int y = 0; y < h; y++, d += stride) {
++        const uint8_t *a = rows[y], *b = rows[y + (next != 0)];
++        for (int x = 0; x < w; x++) {
++            int v = (32 + a[x]*k[0] + a[x+1]*k[1] + b[x]*k[2] + b[x+1]*k[3]) >> 6;
++            d[x] = avg ? (v + d[x] + 1) >> 1 : v;
++        }
++    }
++}
++#endif
++
++#ifdef BENCH_FF_PIE_VERTICAL_CHROMA
++void bench_pie_chroma_vertical8(uint8_t *, const uint8_t *, ptrdiff_t, int, int, const int8_t *);
++#endif
++
++void bench_ff_simd_ref_chroma(H264ChromaContext *, int);
++static __attribute__((noinline)) void scalar_chroma(uint8_t *dst, const uint8_t *src, ptrdiff_t stride, int h, int x, int y, int w, int avg)
++{
++    H264ChromaContext ref;
++    bench_ff_simd_ref_chroma(&ref, 8);
++    (avg ? ref.avg_h264_chroma_pixels_tab : ref.put_h264_chroma_pixels_tab)[w == 8 ? 0 : 1](dst, src, stride, h, x, y);
++}
++
++static void chroma(uint8_t *dst, const uint8_t *src, ptrdiff_t stride, int h,
++                   int x, int y, int w, int avg)
++{
++    if (!bench_pie_stack_ok()) {
++        scalar_chroma(dst, src, stride, h, x, y, w, avg);
++        return;
++    }
++
++#ifdef BENCH_FF_PIE_FULLPEL
++    if (x == 0 && y == 0) {
++        bench_pie_fullpel(dst, src, stride, w, h, avg);
++        return;
++    }
++#endif
++    _Alignas(16) int8_t weights[16] = {(8-x)*(8-y), x*(8-y), (8-x)*y, x*y};
++#ifdef BENCH_FF_PIE_VERTICAL_CHROMA
++    // Keep staged reads when an overlapping destination could overwrite a future source row.
++    if (!x && y && w == 8 && h > 0 && stride >= 8 &&
++        !(((uintptr_t)src | (uintptr_t)dst | stride) & 7) &&
++        ((uintptr_t)dst <= (uintptr_t)src || (uintptr_t)dst > (uintptr_t)(src + h * stride + 7)) &&
++        bench_pie_wide_ram(src) && bench_pie_wide_ram(dst)) {
++        bench_pie_chroma_vertical8(dst, src, stride, h, avg, weights);
++        return;
++    }
++#endif
++    _Alignas(16) ChromaRow rows[17];
++    while (h > 0) {
++        int count = h > 16 ? 16 : h;
++        int nrows = count + (y != 0), cols = w + (x != 0);
++#ifdef BENCH_FF_PIE_CHROMA_TAP_ROWS
++        bench_pie_stage_taps(rows[0], src, sizeof(*rows), stride, cols, nrows);
++#else
++        for (int r = 0; r < nrows; ++r)
++            memcpy(rows[r], src + r * stride, cols);
++#endif
++#ifdef BENCH_FF_PIE_MODEL
++        if (!x)
++            for (int r = 0; r < nrows; ++r)
++                rows[r][w] = 0;
++#endif
++        if ((((uintptr_t)dst | stride) & (w-1)) == 0 && bench_pie_wide_ram(dst))
++            bench_pie_bilinear(dst, rows, stride, count, w, avg, weights, y ? 16 : 0);
++        else {
++            _Alignas(16) ChromaRow result[16];
++            for (int r = 0; avg && r < count; r++) memcpy(result[r], dst+r*stride, w);
++            bench_pie_bilinear(result[0], rows, 16, count, w, avg, weights, y ? 16 : 0);
++            for (int r = 0; r < count; r++) memcpy(dst+r*stride, result[r], w);
++        }
++        h -= count;
++        if (h) {
++            src += count*stride;
++            dst += count*stride;
++        }
++    }
++}
++
++#define MC(W, OP, AVG) \
++static void OP##W(uint8_t *d, const uint8_t *s, ptrdiff_t stride, int h, int x, int y) \
++{ chroma(d, s, stride, h, x, y, W, AVG); }
++MC(8, put, 0)
++MC(4, put, 0)
++MC(8, avg, 1)
++MC(4, avg, 1)
++
++void bench_pie_set_chroma(H264ChromaContext *c)
++{
++    c->put_h264_chroma_pixels_tab[0] = put8;
++    c->avg_h264_chroma_pixels_tab[0] = avg8;
++#ifdef BENCH_FF_PIE_P4_FAST
++    return;
++#endif
++    c->put_h264_chroma_pixels_tab[1] = put4;
++    c->avg_h264_chroma_pixels_tab[1] = avg4;
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/chroma_filter.S
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++/* dst, bounded 16-byte input rows, dst stride, height, width, avg,
++ * signed-byte weights, step to second row (0 or 16).
++ * The bilinear weights sum to 64, so the signed-byte bias cancels
++ * when converting back from QACC after division by 64. */
++    .text
++    .align 2
++    .global bench_pie_bilinear
++    .type bench_pie_bilinear,@function
++bench_pie_bilinear:
++    mv t3, a6
++    esp.vld.128.ip q7, t3, 0
++    la t3, .Lconstants
++    esp.vldbc.8.ip q6, t3, 1
++    esp.vldbc.8.ip q5, t3, 0
++    la t3, .Lround
++    li t4, 6
++    li t5, 1
++    esp.movx.w.sar t5
++1:  esp.ldqa.s8.128.ip t3, 0
++    add t5, a1, a7
++    esp.vld.128.ip q0, a1, 16
++    esp.vld.128.ip q1, t5, 0
++    esp.xorq q0, q0, q6
++    esp.xorq q1, q1, q6
++    esp.vsmulas.s8.qacc q0, q7, 0
++    esp.vsmulas.s8.qacc q1, q7, 2
++    /* Only the low eight lanes are stored. */
++    esp.srci.2q q2, q0, 0
++    esp.srci.2q q3, q1, 0
++    esp.vsmulas.s8.qacc q0, q7, 1
++    esp.vsmulas.s8.qacc q1, q7, 3
++    esp.srcmb.s8.qacc q0, t4, 1
++    esp.xorq q0, q0, q6
++    li t5, 4
++    beq a4, t5, 3f
++    beqz a5, 2f
++    esp.vld.l.64.ip q1, a0, 0
++    .macro average
++    esp.orq q2, q0, q1
++    esp.xorq q3, q0, q1
++    esp.vsr.u32 q3, q3
++    esp.andq q3, q3, q5
++    esp.vsub.u8 q0, q2, q3
++    .endm
++    average
++2:  esp.vst.l.64.ip q0, a0, 0
++    j 5f
++3:  beqz a5, 4f
++    lw t5, 0(a0)
++    esp.movi.32.q q1, t5, 0
++    average
++4:  esp.movi.32.a q0, t5, 0
++    sw t5, 0(a0)
++5:  add a0, a0, a2
++    addi a3, a3, -1
++    bnez a3, 1b
++    ret
++    .size bench_pie_bilinear, .-bench_pie_bilinear
++
++#ifdef BENCH_FF_PIE_VERTICAL_CHROMA
++    .align 2
++    .global bench_pie_chroma_vertical8
++    .type bench_pie_chroma_vertical8,@function
++/* dst, src, common stride, rows, average, [top weight, 0, bottom weight, 0].
++ * Lanes 0..7 read eight bytes from each source row, retaining one row.
++ * QACC starts at 32. The two weights sum to 64. */
++bench_pie_chroma_vertical8:
++    esp.vld.128.ip q7, a5, 0
++    la t3, .Lconstants
++    esp.vldbc.8.ip q6, t3, 1
++    esp.vldbc.8.ip q5, t3, 0
++    la t3, .Lround
++    li t4, 6
++    li t5, 1
++    esp.movx.w.sar t5
++    esp.vld.l.64.xp q1, a1, a2
++    esp.xorq q1, q1, q6
++1:  esp.ldqa.s8.128.ip t3, 0
++    esp.vsmulas.s8.qacc q1, q7, 0
++    esp.vld.l.64.xp q1, a1, a2
++    esp.xorq q1, q1, q6
++    esp.vsmulas.s8.qacc q1, q7, 2
++    esp.srcmb.s8.qacc q0, t4, 1
++    esp.xorq q0, q0, q6
++    beqz a4, 2f
++    esp.vld.l.64.ip q4, a0, 0
++    esp.orq q2, q0, q4
++    esp.xorq q3, q0, q4
++    esp.vsr.u32 q3, q3
++    esp.andq q3, q3, q5
++    esp.vsub.u8 q0, q2, q3
++2:  esp.vst.l.64.xp q0, a0, a2
++    addi a3, a3, -1
++    bnez a3, 1b
++    ret
++    .size bench_pie_chroma_vertical8, .-bench_pie_chroma_vertical8
++#endif
++
++    .section .rodata
++.Lconstants:
++    .byte 128,127
++    .balign 16
++.Lround:
++    .fill 16, 1, 32
+--- /dev/null
++++ b/esp-idf/riscv_pie/deblock.c
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++// Copyright (c) 2003-2011 Michael Niedermayer
++// Modified by the ffmpeg-esp port on 2026-12-05.
++// Filter equations adapted from FFmpeg's h264dsp_template.c.
++#include "libavcodec/h264dsp.h"
++#include "simd.h"
++#ifdef BENCH_FF_PIE_FLAT_V
++#include "flat_luma.h"
++#endif
++#ifdef BENCH_FF_PIE_LUMA_V
++#include "luma_normal.h"
++#if defined(__riscv) && !CONFIG_IDF_TARGET_ESP32P4
++#error "Vertical PIE luma filtering requires the IDF ESP32-P4 address map"
++#endif
++#endif
++#include <stdlib.h>
++#include <string.h>
++
++#ifndef BENCH_FF_PIE_MODEL
++void bench_pie_edge_mask(uint8_t *, const uint8_t *, const uint8_t *, ptrdiff_t);
++#else
++static void bench_pie_edge_mask(uint8_t *out, const uint8_t *v, const uint8_t *limit, ptrdiff_t s)
++{
++    for (int i = 0; i < 16; i++)
++        out[i] = abs(v[s+i] - v[2*s+i]) < limit[0] &&
++                 abs(v[i] - v[s+i]) < limit[1] && abs(v[3*s+i] - v[2*s+i]) < limit[1];
++}
++#endif
++
++static int clamp(int x, int low, int high)
++{
++    return x < low ? low : x > high ? high : x;
++}
++
++static void filter(uint8_t *pix, ptrdiff_t across, ptrdiff_t along, int group,
++                   int alpha, int beta, const int8_t *tc0, int luma)
++{
++    if (!alpha || !beta) return;
++    _Alignas(16) uint8_t mask[16];
++    uint8_t limits[] = {alpha, beta};
++    int count = 4 * group;
++    const uint8_t *start = pix - 2*across;
++    if (!bench_pie_stack_ok()) {
++        for (int i = 0; i < count; ++i) {
++            const uint8_t *v = start + i*along;
++            mask[i] = abs(v[across] - v[2*across]) < alpha &&
++                      abs(v[0] - v[across]) < beta && abs(v[3*across] - v[2*across]) < beta;
++        }
++    } else if (along == 1 && count == 16 && !(((uintptr_t)start | across) & 15) &&
++        bench_pie_wide_ram(start)) {
++        bench_pie_edge_mask(mask, start, limits, across);
++    } else {
++        _Alignas(16) uint8_t taps[4*16] = {0};
++        if (along == 1) {
++            for (int k = 0; k < 4; k++) memcpy(taps+k*16, start+k*across, count);
++        } else {
++            for (int i = 0; i < count; i++)
++                for (int k = 0; k < 4; k++) taps[k*16+i] = start[i*along+k];
++        }
++        bench_pie_edge_mask(mask, taps, limits, 16);
++    }
++    static const uint8_t none[16];
++    if (!memcmp(mask, none, count)) return;
++    for (int i = 0; i < count; i++, pix += along) {
++        if (!mask[i]) continue;
++        int p1 = pix[-2*across], p0 = pix[-across], q0 = pix[0], q1 = pix[across];
++        if (tc0) {
++            int base = tc0[i/group];
++            if (base < 0 || (!base && !luma)) continue;
++            int tc = base;
++            if (luma) {
++                int mid = (p0 + q0 + 1) >> 1;
++                int p2 = pix[-3*across], q2 = pix[2*across];
++                if (abs(p2-p0) < beta) {
++                    pix[-2*across] = p1 + clamp(((p2+mid)>>1)-p1, -base, base);
++                    tc++;
++                }
++                if (abs(q2-q0) < beta) {
++                    pix[across] = q1 + clamp(((q2+mid)>>1)-q1, -base, base);
++                    tc++;
++                }
++            }
++            int delta = clamp(((q0-p0)*4 + p1-q1 + 4) >> 3, -tc, tc);
++            pix[-across] = clamp(p0+delta, 0, 255);
++            pix[0] = clamp(q0-delta, 0, 255);
++        } else {
++            int left = (2*p1+p0+q1+2) >> 2, right = (2*q1+q0+p1+2) >> 2;
++            if (luma && abs(p0-q0) < (alpha>>2)+2) {
++                int p2 = pix[-3*across], q2 = pix[2*across];
++                if (abs(p2-p0) < beta) {
++                    left = (p2+2*p1+2*p0+2*q0+q1+4) >> 3;
++                    pix[-2*across] = (p2+p1+p0+q0+2) >> 2;
++                    pix[-3*across] = (2*pix[-4*across]+3*p2+p1+p0+q0+4) >> 3;
++                }
++                if (abs(q2-q0) < beta) {
++                    right = (p1+2*p0+2*q0+2*q1+q2+4) >> 3;
++                    pix[across] = (p0+q0+q1+q2+2) >> 2;
++                    pix[2*across] = (2*pix[3*across]+3*q2+q1+q0+p0+4) >> 3;
++                }
++            }
++            pix[-across] = left;
++            pix[0] = right;
++        }
++    }
++}
++
++#define EDGE(NAME, ACROSS, ALONG, GROUP, LUMA) \
++static void NAME(uint8_t *p, ptrdiff_t s, int a, int b, int8_t *tc) \
++{ filter(p, ACROSS, ALONG, GROUP, a, b, tc, LUMA); } \
++static void NAME##_intra(uint8_t *p, ptrdiff_t s, int a, int b) \
++{ filter(p, ACROSS, ALONG, GROUP, a, b, NULL, LUMA); }
++
++EDGE(v_luma, s, 1, 4, 1)
++EDGE(h_luma, 1, s, 4, 1)
++EDGE(h_luma_mbaff, 1, s, 2, 1)
++EDGE(v_chroma, s, 1, 2, 0)
++EDGE(h_chroma, 1, s, 2, 0)
++EDGE(h_chroma_mbaff, 1, s, 1, 0)
++EDGE(h_chroma422, 1, s, 4, 0)
++
++#if defined(BENCH_FF_PIE_FLAT_V) || defined(BENCH_FF_PIE_LUMA_V)
++static void v_luma_normal(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc)
++{
++    if (!alpha || !beta)
++        return;
++#ifdef BENCH_FF_PIE_FLAT_V
++    if (bench_luma_flat_v(pix, stride, tc))
++        return;
++#endif
++#ifdef BENCH_FF_PIE_LUMA_V
++    // The six rows belong to one plane. Both endpoints must support 128-bit accesses.
++    if (!(((uintptr_t)pix | (uintptr_t)stride) & 15) &&
++        bench_pie_wide_ram(pix - 3 * stride) && bench_pie_wide_ram(pix + 2 * stride)) {
++        bench_luma_rows(pix - 3 * stride, stride, alpha, beta, tc);
++        return;
++    }
++#endif
++    v_luma(pix, stride, alpha, beta, tc);
++}
++#endif
++
++#define SET(SLOT, FN) c->SLOT = FN; c->SLOT##_intra = FN##_intra
++void bench_pie_set_deblock(H264DSPContext *c, int chroma_format_idc)
++{
++    SET(v_loop_filter_luma, v_luma);
++#if defined(BENCH_FF_PIE_FLAT_V) || defined(BENCH_FF_PIE_LUMA_V)
++    c->v_loop_filter_luma = v_luma_normal;
++#endif
++#ifdef BENCH_FF_PIE_P4_FAST
++    return;
++#endif
++    SET(h_loop_filter_luma, h_luma);
++    SET(h_loop_filter_luma_mbaff, h_luma_mbaff);
++    SET(v_loop_filter_chroma, v_chroma);
++    if (chroma_format_idc <= 1) {
++        SET(h_loop_filter_chroma, h_chroma);
++        SET(h_loop_filter_chroma_mbaff, h_chroma_mbaff);
++    } else {
++        SET(h_loop_filter_chroma, h_chroma422);
++        SET(h_loop_filter_chroma_mbaff, h_chroma);
++    }
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/edge.S
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++    .text
++    .align 2
++    .global bench_pie_edge_mask
++    .type bench_pie_edge_mask,@function
++/* Compute alpha/beta eligibility of up to 16 independent lanes. a3 is the distance between tap rows. */
++bench_pie_edge_mask:
++    esp.vld.128.xp q0, a1, a3     /* p1 */
++    esp.vld.128.xp q1, a1, a3     /* p0 */
++    esp.vld.128.xp q2, a1, a3     /* q0 */
++    esp.vld.128.ip q3, a1, 0      /* q1 */
++    .macro below out, x, y
++    esp.vmax.u8 q4, \x, \y
++    esp.vmin.u8 q5, \x, \y
++    esp.vsub.u8 q4, q4, q5
++    esp.vcmp.lt.u8 \out, q4, q6
++    .endm
++    esp.vldbc.8.ip q6, a2, 1
++    below q7, q1, q2
++    esp.vldbc.8.ip q6, a2, 0
++    below q0, q0, q1
++    esp.andq q7, q7, q0
++    below q3, q3, q2
++    esp.andq q7, q7, q3
++    esp.vst.128.ip q7, a0, 0
++    ret
++    .size bench_pie_edge_mask, .-bench_pie_edge_mask
+--- /dev/null
++++ b/esp-idf/riscv_pie/idct.c
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++// Copyright (c) 2004-2011 Michael Niedermayer
++// Modified by the ffmpeg-esp port on 2026-12-05.
++// Integer transform and block dispatch adapted from FFmpeg's h264idct_template.c.
++#include "libavcodec/h264dsp.h"
++#include "libavcodec/h264_parse.h"
++#include "libavcodec/h264idct.h"
++#include "simd.h"
++#include <string.h>
++
++static uint8_t clip(int n)
++{
++    return n < 0 ? 0 : n > 255 ? 255 : n;
++}
++
++#ifndef BENCH_FF_PIE_MODEL
++void bench_pie_idct4_add(uint8_t *, ptrdiff_t, int16_t *);
++void bench_pie_idct4(int32_t [][4]);
++void bench_pie_idct8(int32_t [][4]);
++void bench_pie_dc(uint8_t *, ptrdiff_t, int, const uint8_t *, int);
++#else
++static void one_dim(int32_t v[][4], int w)
++{
++    for (int i = 0; i < 4; i++) {
++        int x[8], b[8];
++        for (int n = 0; n < w; n++) x[n] = v[n][i];
++        int step = w / 4;
++        int a0 = x[0] + x[2*step], a2 = x[0] - x[2*step];
++        int a4 = (x[step] >> 1) - x[3*step], a6 = x[step] + (x[3*step] >> 1);
++        if (w == 4) {
++            b[0] = a0 + a6; b[1] = a2 + a4; b[2] = a2 - a4; b[3] = a0 - a6;
++            for (int n = 0; n < 4; n++) v[n][i] = b[n];
++        } else {
++            int a1 = x[5] - x[3] - x[7] - (x[7] >> 1);
++            int a3 = x[1] + x[7] - x[3] - (x[3] >> 1);
++            int a5 = x[7] - x[1] + x[5] + (x[5] >> 1);
++            int a7 = x[3] + x[5] + x[1] + (x[1] >> 1);
++            int even[] = {a0 + a6, a2 + a4, a2 - a4, a0 - a6};
++            int odd[] = {a7 - (a1 >> 2), (a3 >> 2) - a5, a3 + (a5 >> 2), (a7 >> 2) + a1};
++            for (int n = 0; n < 4; n++) {
++                v[n][i] = even[n] + odd[n];
++                v[7-n][i] = even[n] - odd[n];
++            }
++        }
++    }
++}
++#define bench_pie_idct4(v) one_dim(v, 4)
++#define bench_pie_idct8(v) one_dim(v, 8)
++static void bench_pie_dc(uint8_t *dst, ptrdiff_t stride, int w, const uint8_t *mag, int sub)
++{
++    for (int y = 0; y < w; y++, dst += stride)
++        for (int x = 0; x < w; x++) dst[x] = clip(dst[x] + (sub ? -*mag : *mag));
++}
++#endif
++
++static void transform(uint8_t *dst, int16_t *block, ptrdiff_t stride, int w)
++{
++    _Alignas(16) int32_t v[8][4];
++    if (!bench_pie_stack_ok()) {
++        if (w == 4) ff_h264_idct_add_8_c(dst, block, stride);
++        else ff_h264_idct8_add_8_c(dst, block, stride);
++        return;
++    }
++    block[0] = (int16_t)(block[0] + 32);
++#ifndef BENCH_FF_PIE_MODEL
++    if (w == 4 && !((uintptr_t)block & 15) && !(((uintptr_t)dst | stride) & 3) &&
++        bench_pie_wide_ram(block)) {
++        bench_pie_idct4_add(dst, stride, block);
++        return;
++    }
++#endif
++    for (int x = 0; x < w; x += 4) {
++        for (int y = 0; y < w; y++)
++            for (int i = 0; i < 4; i++) v[y][i] = block[y*w+x+i];
++        if (w == 4) bench_pie_idct4(v); else bench_pie_idct8(v);
++        for (int y = 0; y < w; y++)
++            for (int i = 0; i < 4; i++) block[y*w+x+i] = (int16_t)v[y][i];
++    }
++    for (int x = 0; x < w; x += 4) {
++        for (int y = 0; y < w; y++)
++            for (int i = 0; i < 4; i++) v[y][i] = block[(x+i)*w+y];
++        if (w == 4) bench_pie_idct4(v); else bench_pie_idct8(v);
++        for (int y = 0; y < w; y++)
++            for (int i = 0; i < 4; i++) {
++                uint8_t *pixel = dst + y*stride+x+i;
++                *pixel = clip(*pixel + (v[y][i] >> 6));
++            }
++    }
++    memset(block, 0, w * w * sizeof(*block));
++}
++
++static void dc(uint8_t *dst, int16_t *block, ptrdiff_t stride, int w)
++{
++    int value = (block[0] + 32) >> 6;
++    block[0] = 0;
++    if (!bench_pie_stack_ok() || (((uintptr_t)dst | stride) & (w - 1)) || (w == 8 && !bench_pie_wide_ram(dst))) {
++        for (int y = 0; y < w; y++, dst += stride)
++            for (int x = 0; x < w; x++) dst[x] = clip(dst[x] + value);
++        return;
++    }
++    uint8_t magnitude = clip(value < 0 ? -value : value);
++    bench_pie_dc(dst, stride, w, &magnitude, value < 0);
++}
++
++#define ENTRY(W, FN) \
++static void FN##W(uint8_t *dst, int16_t *block, ptrdiff_t stride) \
++{ FN(dst, block, stride, W); }
++ENTRY(4, transform)
++ENTRY(8, transform)
++ENTRY(4, dc)
++ENTRY(8, dc)
++
++static void luma(uint8_t *dst, const int *offset, int16_t *blocks, ptrdiff_t stride,
++                 const uint8_t *nnz, int w, int intra)
++{
++    for (int i = 0; i < 16; i += w*w/16) {
++        int count = nnz[scan8[i]];
++        int16_t *b = blocks + 16*i;
++        if (intra ? count != 0 : count > 1 || (count == 1 && !b[0]))
++            transform(dst + offset[i], b, stride, w);
++        else if (b[0] && (intra || count))
++            dc(dst + offset[i], b, stride, w);
++    }
++}
++
++#define LUMA(NAME, W, INTRA) \
++static void NAME(uint8_t *dst, const int *off, int16_t *b, ptrdiff_t s, const uint8_t *n) \
++{ luma(dst, off, b, s, n, W, INTRA); }
++LUMA(add16, 4, 0)
++LUMA(add16intra, 4, 1)
++LUMA(add4, 8, 0)
++
++static void add_chroma(uint8_t **dst, const int *off, int16_t *b, ptrdiff_t s, const uint8_t *n)
++{
++    for (int plane = 1; plane <= 2; plane++)
++        for (int i = plane*16; i < plane*16 + 4; i++) {
++            if (n[scan8[i]]) transform4(dst[plane-1] + off[i], b+i*16, s);
++            else if (b[i*16]) dc4(dst[plane-1] + off[i], b+i*16, s);
++        }
++}
++
++void bench_pie_set_idct(H264DSPContext *c, int chroma_format_idc)
++{
++    c->idct_add = transform4;
++    c->idct_dc_add = dc4;
++    c->idct8_dc_add = dc8;
++    c->idct_add16 = add16;
++    c->idct_add16intra = add16intra;
++    if (chroma_format_idc <= 1) c->idct_add8 = add_chroma;
++#ifdef BENCH_FF_PIE_P4_FAST
++    return;
++#endif
++    c->idct8_add = transform8;
++    c->idct8_add4 = add4;
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/init.c
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "simd.h"
++#include "libavcodec/h264qpel.h"
++#include "libavcodec/h264chroma.h"
++#include "libavcodec/h264dsp.h"
++
++#ifdef ESP_PLATFORM
++#include "sdkconfig.h"
++#if CONFIG_IDF_TARGET_ESP32S31
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#endif
++#endif
++
++void bench_pie_set_qpel(H264QpelContext *);
++void bench_pie_set_chroma(H264ChromaContext *);
++void bench_pie_set_idct(H264DSPContext *, int);
++void bench_pie_set_deblock(H264DSPContext *, int);
++void bench_pie_set_weight(H264DSPContext *);
++
++bool bench_ff_simd_core_ok(void)
++{
++#if defined(CONFIG_IDF_TARGET_ESP32S31) && CONFIG_IDF_TARGET_ESP32S31
++#if CONFIG_FFMPEG_ESP_THREADS > 1
++    return false;
++#elif CONFIG_FREERTOS_SMP
++    return vTaskCoreAffinityGet(xTaskGetCurrentTaskHandle()) == (1U << 1) && xPortGetCoreID() == 1;
++#else
++    return xTaskGetCoreID(NULL) == 1 && xPortGetCoreID() == 1;
++#endif
++#else
++    return true;
++#endif
++}
++
++void bench_ff_simd_init_qpel(H264QpelContext *c, int depth)
++{
++#ifdef BENCH_FF_PIE_QPEL
++    if (depth == 8 && bench_ff_simd_core_ok()) bench_pie_set_qpel(c);
++#endif
++}
++
++void bench_ff_simd_init_chroma(H264ChromaContext *c, int depth)
++{
++#ifdef BENCH_FF_PIE_CHROMA
++    if (depth == 8 && bench_ff_simd_core_ok()) bench_pie_set_chroma(c);
++#endif
++}
++
++void bench_ff_simd_init_dsp(H264DSPContext *c, int depth, int format)
++{
++    if (depth != 8 || !bench_ff_simd_core_ok()) return;
++#ifdef BENCH_FF_PIE_IDCT
++    bench_pie_set_idct(c, format);
++#endif
++#ifdef BENCH_FF_PIE_DEBLOCK
++    bench_pie_set_deblock(c, format);
++#endif
++#ifdef BENCH_FF_PIE_WEIGHT
++    bench_pie_set_weight(c);
++#endif
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/pixels.S
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++    .text
++    .align 2
++    .global bench_pie_pixels
++    .type bench_pie_pixels,@function
++/* dst, src, dst stride, src stride, width (4/8/16), rows, avg */
++bench_pie_pixels:
++    la      t0, .Lmask
++    mv      t1, a3
++    mv      a3, t0
++    esp.vld.128.ip q4, a3, 0
++    li      a3, 1
++    esp.movx.w.sar a3
++    li      t0, 8
++    beq     a4, t0, .Lshort
++    li      t0, 4
++    beq     a4, t0, .Lfour
++    .macro rows load, store
++1:  \load q0, a1, 0
++    beqz    a6, 2f
++    \load q1, a0, 0
++    esp.orq q2, q0, q1
++    esp.xorq q3, q0, q1
++    esp.vsr.u32 q3, q3
++    esp.andq q3, q3, q4
++    esp.vsub.u8 q0, q2, q3
++2:  \store q0, a0, 0
++    add     a0, a0, a2
++    add     a1, a1, t1
++    addi    a5, a5, -1
++    bnez    a5, 1b
++    ret
++    .endm
++    rows esp.vld.128.ip, esp.vst.128.ip
++.Lshort:
++    rows esp.vld.l.64.ip, esp.vst.l.64.ip
++.Lfour:
++    lw a3, 0(a1)
++    beqz a6, 1f
++    esp.movi.32.q q0, a3, 0
++    lw a3, 0(a0)
++    esp.movi.32.q q1, a3, 0
++    esp.orq q2, q0, q1
++    esp.xorq q3, q0, q1
++    esp.vsr.u32 q3, q3
++    esp.andq q3, q3, q4
++    esp.vsub.u8 q0, q2, q3
++    esp.movi.32.a q0, a3, 0
++1:  sw a3, 0(a0)
++    add a0, a0, a2
++    add a1, a1, t1
++    addi a5, a5, -1
++    bnez a5, .Lfour
++    ret
++    .size bench_pie_pixels, .-bench_pie_pixels
++
++    .section .rodata
++    .balign 16
++.Lmask:
++    .fill 16, 1, 0x7f
+--- /dev/null
++++ b/esp-idf/riscv_pie/qpel.c
+@@ -0,0 +1,233 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "libavcodec/h264qpel.h"
++#include "simd.h"
++#include <string.h>
++#ifdef BENCH_FF_PIE_QPEL_TAP_ROWS
++#include "tap_rows.h"
++#endif
++
++enum { PRED = 16, TAP_STRIDE = 32 };
++typedef uint8_t TapRow[TAP_STRIDE];
++
++static uint8_t clip(int n)
++{
++    return n < 0 ? 0 : n > 255 ? 255 : n;
++}
++
++#ifndef BENCH_FF_PIE_MODEL
++void bench_pie_pixels(uint8_t *, const uint8_t *, ptrdiff_t, ptrdiff_t, int, int, int);
++void bench_pie_half_h(uint8_t *, const TapRow *, int);
++void bench_pie_half_v(uint8_t *, const TapRow *, int);
++void bench_pie_raw_h(int16_t *, const TapRow *, int);
++void bench_pie_six_s16(int32_t *, const int16_t *, ptrdiff_t);
++#else
++static void bench_pie_pixels(uint8_t *d, const uint8_t *s, ptrdiff_t ds, ptrdiff_t ss,
++                             int w, int h, int avg)
++{
++    for (int y = 0; y < h; y++, d += ds, s += ss)
++        for (int i = 0; i < w; i++) d[i] = avg ? (d[i] + s[i] + 1) >> 1 : s[i];
++}
++
++#define SIX(t, s) ((t)[0] + (t)[5*(s)] - 5*((t)[s] + (t)[4*(s)]) + 20*((t)[2*(s)] + (t)[3*(s)]))
++static void bench_pie_half_h(uint8_t *d, const TapRow *t, int h)
++{
++    for (int y = 0; y < h; y++)
++        for (int i = 0; i < PRED; i++) d[y*PRED+i] = clip((SIX(t[y]+i, 1) + 16) >> 5);
++}
++static void bench_pie_half_v(uint8_t *d, const TapRow *t, int h)
++{
++    const uint8_t *all = (const uint8_t *)t;
++    for (int y = 0; y < h; y++)
++        for (int i = 0; i < PRED; i++) d[y*PRED+i] = clip((SIX(all+y*TAP_STRIDE+i, TAP_STRIDE) + 16) >> 5);
++}
++static void bench_pie_raw_h(int16_t *d, const TapRow *t, int h)
++{
++    for (int y = 0; y < h; y++)
++        for (int i = 0; i < PRED; i++) d[y*PRED+i] = SIX(t[y]+i, 1);
++}
++static void bench_pie_six_s16(int32_t *d, const int16_t *t, ptrdiff_t bytes)
++{
++    for (int i = 0; i < 8; i++) d[i] = SIX(t+i, bytes/(ptrdiff_t)sizeof(*t));
++}
++#endif
++
++#if defined(BENCH_FF_QPEL_VERTICAL_REUSE) || defined(BENCH_FF_QPEL_VERTICAL_DIRECT)
++#ifndef BENCH_FF_PIE_MODEL
++void bench_pie_vertical_rows(uint8_t *, const uint8_t *, ptrdiff_t, int);
++#else
++static void bench_pie_vertical_rows(uint8_t *out, const uint8_t *src, ptrdiff_t stride, int w)
++{
++    for (int row = 0; row < w; row++)
++        for (int x = 0; x < w; x++)
++            out[row * PRED + x] = clip((SIX(src + row * stride + x, stride) + 16) >> 5);
++}
++#endif
++#endif
++
++static void pixels(uint8_t *dst, const uint8_t *src, ptrdiff_t ds, ptrdiff_t ss, int w, int avg)
++{
++    if (!(((uintptr_t)src | (uintptr_t)dst | ds | ss) & (w - 1)) &&
++        bench_pie_wide_ram(src) && bench_pie_wide_ram(dst)) {
++        bench_pie_pixels(dst, src, ds, ss, w, w, avg);
++        return;
++    }
++#ifdef BENCH_FF_QPEL_AVG_WORDS
++    if (avg) {
++        // Fractional-pel predictions blend distinct scratch or frame planes.
++        // Use memcpy so arbitrary source alignment and exact row ends are valid.
++        for (int y = 0; y < w; y++, dst += ds, src += ss) {
++            for (int x = 0; x < w; x += 4) {
++                uint32_t a, b;
++                memcpy(&a, src + x, sizeof(a));
++                memcpy(&b, dst + x, sizeof(b));
++                b = (a | b) - (((a ^ b) >> 1) & UINT32_C(0x7f7f7f7f));
++                memcpy(dst + x, &b, sizeof(b));
++            }
++        }
++        return;
++    }
++#endif
++    for (int y = 0; y < w; y++, dst += ds, src += ss) {
++        if (!avg) memcpy(dst, src, w);
++        else for (int i = 0; i < w; i++) dst[i] = (dst[i] + src[i] + 1) >> 1;
++    }
++}
++
++// Only read the H.264 tap footprint. Narrow blocks and emulated edges need
++// not have an extra vector of padding at the right or bottom of a row.
++static void stage(TapRow *t, const uint8_t *src, ptrdiff_t stride, int cols, int rows)
++{
++#ifdef BENCH_FF_PIE_QPEL_TAP_ROWS
++    bench_pie_stage_taps(t[0], src, TAP_STRIDE, stride, cols, rows);
++#else
++    for (int r = 0; r < rows; ++r)
++        memcpy(t[r], src + r * stride, cols);
++#endif
++#ifdef BENCH_FF_PIE_MODEL
++    for (int r = 0; r < rows; ++r)
++        memset(t[r] + cols, 0, TAP_STRIDE - cols);
++#endif
++}
++
++static void half(uint8_t *out, const uint8_t *src, ptrdiff_t stride, int w, int vertical)
++{
++    _Alignas(16) TapRow rows[21];
++    if (vertical) {
++        const uint8_t *first = src - 2 * stride;
++#ifdef BENCH_FF_QPEL_VERTICAL_DIRECT
++        if ((w == 8 || w == 16) && !(((uintptr_t)first | (uintptr_t)stride) & (w - 1)) &&
++            bench_pie_wide_ram(first) && bench_pie_wide_ram(src + (w + 2) * stride)) {
++            bench_pie_vertical_rows(out, first, stride, w);
++            return;
++        }
++#endif
++        stage(rows, first, stride, w, w+5);
++#ifdef BENCH_FF_QPEL_VERTICAL_REUSE
++        if (w == 8 || w == 16) {
++            bench_pie_vertical_rows(out, rows[0], TAP_STRIDE, w);
++            return;
++        }
++#endif
++        bench_pie_half_v(out, rows, w);
++    } else {
++        stage(rows, src - 2, stride, w+5, w);
++        bench_pie_half_h(out, rows, w);
++    }
++}
++
++static void centre(uint8_t *out, const uint8_t *src, ptrdiff_t stride, int w)
++{
++    _Alignas(16) TapRow rows[21];
++    _Alignas(16) int16_t raw[21 * PRED];
++    stage(rows, src - 2*stride - 2, stride, w+5, w+5);
++    bench_pie_raw_h(raw, rows, w+5);
++    for (int y = 0; y < w; y++)
++        for (int x = 0; x < w; x += 8) {
++            _Alignas(16) int32_t v[8];
++            bench_pie_six_s16(v, raw+y*PRED+x, PRED*sizeof(*raw));
++            for (int i = 0; i < 8; i++) out[y*PRED+x+i] = clip((v[i] + 512) >> 10);
++        }
++}
++
++void bench_ff_simd_ref_qpel(H264QpelContext *, int);
++static __attribute__((noinline)) void scalar_qpel(uint8_t *dst, const uint8_t *src, ptrdiff_t stride, int w, int x, int y, int avg)
++{
++    H264QpelContext ref;
++    bench_ff_simd_ref_qpel(&ref, 8);
++    (avg ? ref.avg_h264_qpel_pixels_tab : ref.put_h264_qpel_pixels_tab)[w == 16 ? 0 : w == 8 ? 1 : 2][4*y + x](dst, src, stride);
++}
++
++static void qpel(uint8_t *dst, const uint8_t *src, ptrdiff_t stride, int w, int x, int y, int avg)
++{
++    if (!bench_pie_stack_ok()) {
++        scalar_qpel(dst, src, stride, w, x, y, avg);
++        return;
++    }
++
++    if (!(x | y)) {
++#ifdef BENCH_FF_PIE_FULLPEL
++        bench_pie_fullpel(dst, src, stride, w, w, avg);
++#else
++        pixels(dst, src, stride, stride, w, avg);
++#endif
++        return;
++    }
++    _Alignas(16) uint8_t first[PRED*PRED], second[PRED*PRED];
++    if (!x || !y) {
++        half(first, src, stride, w, y != 0);
++        if ((x | y) & 1)
++            pixels(first, src + (x == 3) + (y == 3)*stride, PRED, stride, w, 1);
++    } else if (x == 2 || y == 2) {
++        centre(first, src, stride, w);
++        if (x != y) {
++            half(second, src + (x == 3) + (y == 3)*stride, stride, w, y == 2);
++            pixels(first, second, PRED, PRED, w, 1);
++        }
++    } else {
++        half(first, src + (y == 3)*stride, stride, w, 0);
++        half(second, src + (x == 3), stride, w, 1);
++        pixels(first, second, PRED, PRED, w, 1);
++    }
++    pixels(dst, first, stride, PRED, w, avg);
++}
++
++#define ENTRY(W, OP, AVG, X, Y) \
++static void OP##W##_##X##Y(uint8_t *d, const uint8_t *s, ptrdiff_t stride) \
++{ qpel(d, s, stride, W, X, Y, AVG); }
++#define ROW(W, OP, AVG, Y) \
++    ENTRY(W,OP,AVG,0,Y) ENTRY(W,OP,AVG,1,Y) ENTRY(W,OP,AVG,2,Y) ENTRY(W,OP,AVG,3,Y)
++#define WIDTH(W, OP, AVG) ROW(W,OP,AVG,0) ROW(W,OP,AVG,1) ROW(W,OP,AVG,2) ROW(W,OP,AVG,3)
++WIDTH(16, put, 0)
++WIDTH(8, put, 0)
++WIDTH(4, put, 0)
++WIDTH(16, avg, 1)
++WIDTH(8, avg, 1)
++WIDTH(4, avg, 1)
++
++#define PHASES(F) {F##_00,F##_10,F##_20,F##_30,F##_01,F##_11,F##_21,F##_31, \
++                   F##_02,F##_12,F##_22,F##_32,F##_03,F##_13,F##_23,F##_33}
++
++void bench_pie_set_qpel(H264QpelContext *c)
++{
++    static const qpel_mc_func put[3][16] = {PHASES(put16), PHASES(put8), PHASES(put4)};
++    static const qpel_mc_func avg[3][16] = {PHASES(avg16), PHASES(avg8), PHASES(avg4)};
++#ifdef BENCH_FF_PIE_P4_FAST
++    // Bit (4*y + x) selects the quarter-pixel phase. Width 4 stays in C.
++    static const uint16_t put_mask[] = {0xfffe, 0xa1a0}, avg_mask[] = {0xfffe, 0xaba4};
++#ifdef BENCH_FF_PIE_FULLPEL
++    for (int w = 0; w < 2; w++) {
++        c->put_h264_qpel_pixels_tab[w][0] = put[w][0];
++        c->avg_h264_qpel_pixels_tab[w][0] = avg[w][0];
++    }
++#endif
++    for (int w = 0; w < 2; w++)
++        for (int phase = 0; phase < 16; phase++) {
++            if (put_mask[w] & (1u << phase)) c->put_h264_qpel_pixels_tab[w][phase] = put[w][phase];
++            if (avg_mask[w] & (1u << phase)) c->avg_h264_qpel_pixels_tab[w][phase] = avg[w][phase];
++        }
++#else
++    memcpy(c->put_h264_qpel_pixels_tab, put, sizeof(put));
++    memcpy(c->avg_h264_qpel_pixels_tab, avg, sizeof(avg));
++#endif
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/simd.h
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef ESP_PLATFORM
++#include "sdkconfig.h"
++#if CONFIG_IDF_TARGET_ESP32P4
++#include "soc/soc.h"
++#elif CONFIG_IDF_TARGET_ESP32S31
++#include "esp_memory_utils.h"
++#endif
++#endif
++
++// The P4 default heap can also return RTC RAM or SPM. Neither region
++// supports the full-width vector accesses used by the decoder.
++static inline bool bench_pie_wide_ram(const void *p)
++{
++#if defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_IDF_TARGET_ESP32P4
++    uintptr_t addr = (uintptr_t)p;
++    return (addr >= SOC_DRAM_LOW && addr < SOC_DRAM_HIGH) ||
++           (addr >= SOC_EXTRAM_LOW && addr < SOC_EXTRAM_HIGH);
++#elif defined(CONFIG_IDF_TARGET_ESP32S31) && CONFIG_IDF_TARGET_ESP32S31
++    return esp_ptr_in_dram(p) || esp_ptr_external_ram(p);
++#else
++    (void)p;
++    return true;
++#endif
++}
++
++// A task stack is one allocation. Its frame address identifies its memory region.
++static inline bool bench_pie_stack_ok(void)
++{
++    return bench_pie_wide_ram(__builtin_frame_address(0));
++}
++
++bool bench_ff_simd_core_ok(void);
++int bench_ff_simd_selftest(void);
++int bench_ff_simd_selftest_once(void);
++
++#ifdef BENCH_FF_PIE_FULLPEL
++void bench_pie_fullpel(uint8_t *dst, const uint8_t *src, ptrdiff_t stride, int width, int height, bool avg);
++#endif
++
++#ifdef BENCH_FF_PIE_COPY_MB
++bool bench_pie_copy_mb420(uint8_t *y, uint8_t *u, uint8_t *v,
++                          const uint8_t *ry, const uint8_t *ru, const uint8_t *rv,
++                          ptrdiff_t y_stride, ptrdiff_t uv_stride);
++#endif
+--- /dev/null
++++ b/esp-idf/riscv_pie/six.S
+@@ -0,0 +1,232 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++/* Six H.264 taps sum to 32. Xoring the samples with 128 centres them
++ * for the 16 signed-byte MAC lanes. Add 128 back after rounding, or
++ * 4096 to a raw first-pass result that the vertical filter will consume.
++ * Input rows are 32-byte scratch rows, output rows are 16 pixels.
++ */
++    .text
++    .macro setup
++    la t3, .Ltaps
++    esp.vld.128.ip q7, t3, 16
++    esp.vldbc.8.ip q6, t3, 0
++    li t4, 5
++    .endm
++
++    .macro hstep index
++    esp.vsmulas.s8.qacc q0, q7, \index
++    esp.srci.2q q1, q0, 0
++    .endm
++
++    .macro horizontal
++    esp.vld.128.ip q0, a1, 16
++    esp.vld.128.ip q1, a1, 16
++    esp.xorq q0, q0, q6
++    esp.xorq q1, q1, q6
++    hstep 0
++    hstep 1
++    hstep 2
++    hstep 3
++    hstep 4
++    esp.vsmulas.s8.qacc q0, q7, 5
++    .endm
++
++    .macro finish_pixel
++    esp.srcmb.s8.qacc q2, t4, 1
++    esp.xorq q2, q2, q6
++    esp.vst.128.ip q2, a0, 16
++    addi a2, a2, -1
++    .endm
++
++    .align 2
++    .global bench_pie_half_h
++    .type bench_pie_half_h,@function
++bench_pie_half_h:
++    setup
++    la a3, .Lround
++1:  esp.ldqa.s8.128.ip a3, 0
++    horizontal
++    finish_pixel
++    bnez a2, 1b
++    ret
++    .size bench_pie_half_h, .-bench_pie_half_h
++
++    .align 2
++    .global bench_pie_half_v
++    .type bench_pie_half_v,@function
++bench_pie_half_v:
++    setup
++    la a3, .Lround
++1:  esp.ldqa.s8.128.ip a3, 0
++    mv a4, a1
++    .irp index,0,1,2,3,4,5
++    esp.vld.128.ip q0, a4, 32
++    esp.xorq q0, q0, q6
++    esp.vsmulas.s8.qacc q0, q7, \index
++    .endr
++    addi a1, a1, 32
++    finish_pixel
++    bnez a2, 1b
++    ret
++    .size bench_pie_half_v, .-bench_pie_half_v
++
++#if defined(BENCH_FF_QPEL_VERTICAL_REUSE) || defined(BENCH_FF_QPEL_VERTICAL_DIRECT)
++/* a0: aligned prediction scratch (16-byte pitch), a1: first tap,
++ * a2: signed source pitch, a3: block width and height (8 or 16).
++ * The narrow path reads only the eight live lanes of each tap. */
++    .macro load_row reg, width
++    .if \width == 8
++    esp.vld.l.64.xp \reg, a1, a2
++    .else
++    esp.vld.128.xp \reg, a1, a2
++    .endif
++    esp.xorq \reg, \reg, q6
++    .endm
++
++    .macro predict r0,r1,r2,r3,r4,r5
++    esp.ldqa.s8.128.ip t3, 0
++    esp.vsmulas.s8.qacc \r0, q7, 0
++    esp.vsmulas.s8.qacc \r1, q7, 1
++    esp.vsmulas.s8.qacc \r2, q7, 2
++    esp.vsmulas.s8.qacc \r3, q7, 3
++    esp.vsmulas.s8.qacc \r4, q7, 4
++    esp.vsmulas.s8.qacc \r5, q7, 5
++    /* The oldest row can now hold the rounded output. */
++    esp.srcmb.s8.qacc \r0, t4, 1
++    esp.xorq \r0, \r0, q6
++    esp.vst.128.ip \r0, a0, 16
++    addi a3, a3, -1
++    .endm
++
++#ifdef BENCH_FF_QPEL_VERTICAL_REUSE
++    .macro slide width,r0,r1,r2,r3,r4,r5
++    load_row \r5, \width
++    predict \r0,\r1,\r2,\r3,\r4,\r5
++    beqz a3, .Lvertical_done
++    .endm
++#endif
++    .macro vertical_rows width
++#ifdef BENCH_FF_QPEL_VERTICAL_REUSE
++    .irp reg,q0,q1,q2,q3,q4
++    load_row \reg, \width
++    .endr
++.Lnext\@:
++    slide \width,q0,q1,q2,q3,q4,q5
++    slide \width,q1,q2,q3,q4,q5,q0
++    slide \width,q2,q3,q4,q5,q0,q1
++    slide \width,q3,q4,q5,q0,q1,q2
++    slide \width,q4,q5,q0,q1,q2,q3
++    slide \width,q5,q0,q1,q2,q3,q4
++    j .Lnext\@
++#else
++.Lnext\@:
++    add t0, a1, a2
++    .irp reg,q0,q1,q2,q3,q4,q5
++    load_row \reg, \width
++    .endr
++    mv a1, t0
++    predict q0,q1,q2,q3,q4,q5
++    bnez a3, .Lnext\@
++    ret
++#endif
++    .endm
++    .align 2
++    .global bench_pie_vertical_rows
++    .type bench_pie_vertical_rows,@function
++bench_pie_vertical_rows:
++    setup
++    la t3, .Lround
++    li t0, 8
++    beq a3, t0, .Lvertical8
++    vertical_rows 16
++.Lvertical8:
++    vertical_rows 8
++.Lvertical_done:
++    ret
++    .size bench_pie_vertical_rows, .-bench_pie_vertical_rows
++#endif
++
++    .align 2
++    .global bench_pie_raw_h
++    .type bench_pie_raw_h,@function
++bench_pie_raw_h:
++    setup
++    la a3, .Loffset
++    esp.vldbc.16.ip q5, a3, 0
++    addi sp, sp, -64
++1:  esp.zero.qacc
++    horizontal
++    mv a3, sp
++    esp.st.qacc.l.l.128.ip a3, 16
++    esp.st.qacc.l.h.128.ip a3, 16
++    esp.st.qacc.h.l.128.ip a3, 16
++    esp.st.qacc.h.h.128.ip a3, 0
++    mv a3, sp
++    esp.vld.128.ip q0, a3, 16
++    esp.vld.128.ip q1, a3, 16
++    esp.vld.128.ip q2, a3, 16
++    esp.vld.128.ip q3, a3, 0
++    esp.vunzip.16 q0, q1
++    esp.vunzip.16 q2, q3
++    esp.vadd.s16 q0, q0, q5
++    esp.vadd.s16 q2, q2, q5
++    esp.vst.128.ip q0, a0, 16
++    esp.vst.128.ip q2, a0, 16
++    addi a2, a2, -1
++    bnez a2, 1b
++    addi sp, sp, 64
++    ret
++    .size bench_pie_raw_h, .-bench_pie_raw_h
++
++    .align 2
++    .global bench_pie_six_s16
++    .type bench_pie_six_s16,@function
++/* Eight signed first-pass values per row, a2 is the byte stride. */
++bench_pie_six_s16:
++    slli    a3, a2, 2
++    add     a3, a3, a2
++    add     a3, a1, a3
++    esp.vldext.s16.ip q0, q1, a1, 0
++    esp.vldext.s16.ip q2, q3, a3, 0
++    esp.vadd.s32 q0, q0, q2
++    esp.vadd.s32 q1, q1, q3
++    add     a1, a1, a2
++    sub     a3, a3, a2
++    esp.vldext.s16.ip q2, q3, a1, 0
++    esp.vldext.s16.ip q4, q5, a3, 0
++    esp.vadd.s32 q2, q2, q4
++    esp.vadd.s32 q3, q3, q5
++    add     a1, a1, a2
++    sub     a3, a3, a2
++    esp.vldext.s16.ip q4, q5, a1, 0
++    esp.vldext.s16.ip q6, q7, a3, 0
++    esp.vadd.s32 q4, q4, q6
++    esp.vadd.s32 q5, q5, q7
++    li      a1, 2
++    esp.movx.w.sar a1
++    esp.vsl.s32 q4, q4
++    esp.vsl.s32 q5, q5
++    esp.vsub.s32 q4, q4, q2
++    esp.vsub.s32 q5, q5, q3
++    esp.vsl.s32 q2, q4
++    esp.vsl.s32 q3, q5
++    esp.vadd.s32 q4, q4, q2
++    esp.vadd.s32 q5, q5, q3
++    esp.vadd.s32 q0, q0, q4
++    esp.vadd.s32 q1, q1, q5
++    esp.vst.128.ip q0, a0, 16
++    esp.vst.128.ip q1, a0, 0
++    ret
++    .size bench_pie_six_s16, .-bench_pie_six_s16
++
++    .section .rodata
++    .balign 16
++.Ltaps:
++    .byte 1, -5, 20, 20, -5, 1
++    .zero 10
++    .byte 128
++    .balign 16
++.Lround:
++    .fill 16, 1, 16
++.Loffset:
++    .half 4096
+--- /dev/null
++++ b/esp-idf/riscv_pie/transform.S
+@@ -0,0 +1,225 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++    .text
++    .macro load q, off
++    addi a2, a0, \off
++    esp.vld.128.ip \q, a2, 0
++    .endm
++    .macro store q, off
++    addi a2, a0, \off
++    esp.vst.128.ip \q, a2, 0
++    .endm
++    .macro pair even, odd, lo, hi
++    esp.vadd.s32 q0, \even, \odd
++    esp.vsub.s32 q1, \even, \odd
++    store q0, \lo
++    store q1, \hi
++    .endm
++
++    .align 2
++    .global bench_pie_idct4
++    .type bench_pie_idct4,@function
++bench_pie_idct4:
++    load q0, 0
++    load q1, 16
++    load q2, 32
++    load q3, 48
++    li a1, 1
++    esp.movx.w.sar a1
++    esp.vadd.s32 q4, q0, q2
++    esp.vsub.s32 q5, q0, q2
++    esp.vsr.s32 q6, q1
++    esp.vsub.s32 q6, q6, q3
++    esp.vsr.s32 q7, q3
++    esp.vadd.s32 q7, q7, q1
++    pair q4, q7, 0, 48
++    pair q5, q6, 16, 32
++    ret
++    .size bench_pie_idct4, .-bench_pie_idct4
++
++    .align 2
++    .global bench_pie_idct8
++    .type bench_pie_idct8,@function
++bench_pie_idct8:
++    addi sp, sp, -64
++    load q0, 0
++    load q1, 32
++    load q2, 64
++    load q3, 96
++    li a1, 1
++    esp.movx.w.sar a1
++    esp.vadd.s32 q4, q0, q2
++    esp.vsub.s32 q5, q0, q2
++    esp.vsr.s32 q6, q1
++    esp.vsub.s32 q6, q6, q3
++    esp.vsr.s32 q7, q3
++    esp.vadd.s32 q7, q7, q1
++    mv a1, sp
++    esp.vadd.s32 q0, q4, q7
++    esp.vadd.s32 q1, q5, q6
++    esp.vsub.s32 q2, q5, q6
++    esp.vsub.s32 q3, q4, q7
++    esp.vst.128.ip q0, a1, 16
++    esp.vst.128.ip q1, a1, 16
++    esp.vst.128.ip q2, a1, 16
++    esp.vst.128.ip q3, a1, 0
++
++    load q0, 16
++    load q1, 48
++    load q2, 80
++    load q3, 112
++    esp.vsub.s32 q4, q2, q1
++    esp.vsub.s32 q4, q4, q3
++    esp.vadd.s32 q5, q0, q3
++    esp.vsub.s32 q5, q5, q1
++    esp.vsub.s32 q6, q3, q0
++    esp.vadd.s32 q6, q6, q2
++    esp.vadd.s32 q7, q1, q2
++    esp.vadd.s32 q7, q7, q0
++    esp.vsr.s32 q3, q3
++    esp.vsub.s32 q4, q4, q3
++    esp.vsr.s32 q1, q1
++    esp.vsub.s32 q5, q5, q1
++    esp.vsr.s32 q2, q2
++    esp.vadd.s32 q6, q6, q2
++    esp.vsr.s32 q0, q0
++    esp.vadd.s32 q7, q7, q0
++
++    li a1, 2
++    esp.movx.w.sar a1
++    esp.vsr.s32 q0, q7
++    esp.vadd.s32 q0, q0, q4
++    esp.vsr.s32 q1, q6
++    esp.vadd.s32 q1, q1, q5
++    esp.vsr.s32 q2, q5
++    esp.vsub.s32 q2, q2, q6
++    esp.vsr.s32 q3, q4
++    esp.vsub.s32 q3, q7, q3
++    mv a1, sp
++    /* q0/q1 hold live odd terms, so use q6/q7 for the final sums. */
++    .macro finish odd, low, high
++    esp.vld.128.ip q4, a1, 16
++    esp.vadd.s32 q6, q4, \odd
++    esp.vsub.s32 q7, q4, \odd
++    store q6, \low
++    store q7, \high
++    .endm
++    finish q3, 0, 112
++    finish q2, 16, 96
++    finish q1, 32, 80
++    finish q0, 48, 64
++    addi sp, sp, 64
++    ret
++    .size bench_pie_idct8, .-bench_pie_idct8
++
++    .align 2
++    .global bench_pie_dc
++    .type bench_pie_dc,@function
++/* dst, stride, width, pointer to clamped magnitude, subtract */
++bench_pie_dc:
++    esp.vldbc.8.ip q1, a3, 0
++    mv t0, a2
++    li t1, 4
++    beq a2, t1, .Ldc4
++    .macro apply_dc
++    bnez a4, 1f
++    esp.vadd.u8 q0, q0, q1
++    j 2f
++1:  esp.vsub.u8 q0, q0, q1
++2:
++    .endm
++.Ldc8:
++    esp.vld.l.64.ip q0, a0, 0
++    apply_dc
++    esp.vst.l.64.ip q0, a0, 0
++    add a0, a0, a1
++    addi t0, t0, -1
++    bnez t0, .Ldc8
++    ret
++.Ldc4:
++    lw a3, 0(a0)
++    esp.movi.32.q q0, a3, 0
++    apply_dc
++    esp.movi.32.a q0, a3, 0
++    sw a3, 0(a0)
++    add a0, a0, a1
++    addi t0, t0, -1
++    bnez t0, .Ldc4
++    ret
++    .size bench_pie_dc, .-bench_pie_dc
++
++    .align 2
++    .global bench_pie_idct4_add
++    .type bench_pie_idct4_add,@function
++/* Four columns per butterfly. The first-pass results must wrap to int16_t
++ * before transposition even for legal large transform coefficients. */
++bench_pie_idct4_add:
++    addi sp, sp, -32
++    mv a3, a2
++    esp.vldext.s16.ip q0, q1, a3, 16
++    esp.vldext.s16.ip q2, q3, a3, 0
++    li a3, 1
++    esp.movx.w.sar a3
++    .macro butterfly4
++    esp.vadd.s32 q4, q0, q2
++    esp.vsub.s32 q5, q0, q2
++    esp.vsr.s32 q6, q1
++    esp.vsub.s32 q6, q6, q3
++    esp.vsr.s32 q7, q3
++    esp.vadd.s32 q7, q7, q1
++    esp.vadd.s32 q0, q4, q7
++    esp.vadd.s32 q1, q5, q6
++    esp.vsub.s32 q2, q5, q6
++    esp.vsub.s32 q3, q4, q7
++    .endm
++    butterfly4
++    esp.vunzip.16 q0, q1
++    esp.vunzip.16 q2, q3
++    mv a3, sp
++    esp.vst.128.ip q0, a3, 16
++    esp.vst.128.ip q2, a3, 0
++    mv a3, sp
++    esp.vldext.s16.ip q0, q1, a3, 16
++    esp.vldext.s16.ip q2, q3, a3, 0
++    esp.vunzip.32 q0, q1
++    esp.vunzip.32 q2, q3
++    esp.vunzip.32 q0, q2
++    esp.vunzip.32 q1, q3
++    butterfly4
++    li a3, 6
++    esp.movx.w.sar a3
++    .irp q,q0,q1,q2,q3
++    esp.vsr.s32 \q, \q
++    .endr
++    esp.vunzip.16 q0, q1
++    esp.vunzip.16 q2, q3
++    mv a3, a0
++    .irp off,0,4,8,12
++    lw a4, 0(a3)
++    sw a4, \off(sp)
++    add a3, a3, a1
++    .endr
++    mv a3, sp
++    esp.vldext.u8.ip q4, q5, a3, 0
++    esp.vadd.s16 q0, q0, q4
++    esp.vadd.s16 q2, q2, q5
++    esp.zero.q q6
++    li a3, 255
++    sw a3, 0(sp)
++    mv a3, sp
++    esp.vldbc.16.ip q7, a3, 0
++    esp.vmax.s16 q0, q0, q6
++    esp.vmin.s16 q0, q0, q7
++    esp.vmax.s16 q2, q2, q6
++    esp.vmin.s16 q2, q2, q7
++    esp.vunzip.8 q0, q2
++    .irp lane,0,1,2,3
++    esp.movi.32.a q0, a3, \lane
++    sw a3, 0(a0)
++    add a0, a0, a1
++    .endr
++    esp.vst.128.ip q6, a2, 16
++    esp.vst.128.ip q6, a2, 0
++    addi sp, sp, 32
++    ret
++    .size bench_pie_idct4_add, .-bench_pie_idct4_add
+--- /dev/null
++++ b/esp-idf/riscv_pie/weight.c
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "libavcodec/h264dsp.h"
++#include <string.h>
++#include "simd.h"
++
++typedef struct {
++    int16_t wd, ws;
++    int32_t bias, ceiling;
++} Scale;
++_Static_assert(offsetof(Scale, bias) == 4 && offsetof(Scale, ceiling) == 8, "PIE constants layout");
++
++#ifndef BENCH_FF_PIE_MODEL
++void bench_pie_weight8(uint8_t *, const Scale *, int);
++#else
++static void bench_pie_weight8(uint8_t *p, const Scale *k, int shift)
++{
++    for (int i = 0; i < 8; i++) {
++        int scaled = (p[i]*k->wd + p[i+8]*k->ws + k->bias) >> shift;
++        p[i] = scaled < 0 ? 0 : scaled > 255 ? 255 : scaled;
++    }
++}
++#endif
++
++static void scale(uint8_t *dst, const uint8_t *src, ptrdiff_t s, int h, int w,
++                  int denom, int wd, int ws, int off)
++{
++    int shift = denom + (src != NULL);
++    int bias = src ? ((off + 1) | 1) * (1 << denom) :
++                     off * (1 << denom) + ((1 << denom) >> 1);
++    if (!bench_pie_stack_ok()) {
++        for (int y = 0; y < h; ++y) {
++            for (int x = 0; x < w; ++x) {
++                int v = (dst[y*s+x]*wd + (src ? src[y*s+x]*ws : 0) + bias) >> shift;
++                dst[y*s+x] = v < 0 ? 0 : v > 255 ? 255 : v;
++            }
++        }
++        return;
++    }
++    Scale k = {wd, ws, bias, 255};
++    _Alignas(16) uint8_t pixels[16] = {0};
++    int count = w < 8 ? w : 8;
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x += count) {
++            memcpy(pixels, dst + y*s + x, count);
++            if (src) memcpy(pixels + 8, src + y*s + x, count);
++            bench_pie_weight8(pixels, &k, shift);
++            memcpy(dst + y*s + x, pixels, count);
++        }
++    }
++}
++
++#define WIDTH(W) \
++static void weight##W(uint8_t *d, ptrdiff_t s, int h, int n, int wd, int off) \
++{ scale(d, NULL, s, h, W, n, wd, 0, off); } \
++static void biweight##W(uint8_t *d, uint8_t *src, ptrdiff_t s, int h, int n, int wd, int ws, int off) \
++{ scale(d, src, s, h, W, n, wd, ws, off); }
++WIDTH(16)
++WIDTH(8)
++WIDTH(4)
++WIDTH(2)
++
++void bench_pie_set_weight(H264DSPContext *c)
++{
++    static const h264_weight_func weight[] = {weight16, weight8, weight4, weight2};
++    static const h264_biweight_func biweight[] = {biweight16, biweight8, biweight4, biweight2};
++#ifdef BENCH_FF_PIE_P4_FAST
++    memcpy(c->weight_pixels_tab, weight, 2*sizeof(*weight));
++    return;
++#endif
++    memcpy(c->weight_pixels_tab, weight, sizeof(weight));
++    memcpy(c->biweight_pixels_tab, biweight, sizeof(biweight));
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/weighted.S
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++    .text
++    .align 2
++    .global bench_pie_weight8
++    .type bench_pie_weight8,@function
++/* Eight destination pixels followed by eight source pixels. */
++bench_pie_weight8:
++    esp.vldext.u8.ip q0, q1, a0, 0
++    esp.vldbc.16.ip q2, a1, 2
++    esp.vldbc.16.ip q3, a1, 2
++    li a3, 0
++    esp.movx.w.sar a3
++    esp.vmul.s32.s16xs16 q4, q5, q0, q2
++    esp.vmul.s32.s16xs16 q6, q7, q1, q3
++    esp.vadd.s32 q4, q4, q6
++    esp.vadd.s32 q5, q5, q7
++    esp.vldbc.32.ip q2, a1, 4
++    esp.vldbc.32.ip q3, a1, 0
++    esp.vadd.s32 q4, q4, q2
++    esp.vadd.s32 q5, q5, q2
++    esp.movx.w.sar a2
++    esp.vsr.s32 q4, q4
++    esp.vsr.s32 q5, q5
++    esp.zero.q q2
++    esp.vmax.s32 q4, q4, q2
++    esp.vmax.s32 q5, q5, q2
++    esp.vmin.s32 q4, q4, q3
++    esp.vmin.s32 q5, q5, q3
++    esp.vunzip.16 q4, q5
++    esp.vunzip.8 q4, q5
++    esp.vst.l.64.ip q4, a0, 0
++    ret
++    .size bench_pie_weight8, .-bench_pie_weight8
+--- a/libavcodec/h264chroma.c
++++ b/libavcodec/h264chroma.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * This file is part of FFmpeg.
+  *
+@@ -23,6 +24,11 @@
+ #define BIT_DEPTH 8
+ #define MC2_STATIC
+ #include "h264chroma_template.c"
++#ifdef BENCH_FF_SIMD_HOOKS
++void bench_ff_simd_ref_chroma(H264ChromaContext *c, int bit_depth);
++void bench_ff_simd_init_chroma(H264ChromaContext *c, int bit_depth);
++#define ff_h264chroma_init bench_ff_simd_ref_chroma
++#endif
+ #undef MC2_STATIC
+ #undef BIT_DEPTH
+ 
+@@ -64,3 +70,13 @@ av_cold void ff_h264chroma_init(H264ChromaContext *c, int bit_depth)
+     ff_h264chroma_init_riscv(c, bit_depth);
+ #endif
+ }
++
++#ifdef BENCH_FF_SIMD_HOOKS
++#undef ff_h264chroma_init
++av_cold void ff_h264chroma_init(H264ChromaContext *c, int bit_depth)
++{
++    bench_ff_simd_ref_chroma(c, bit_depth);
++    if (bit_depth == 8)
++        bench_ff_simd_init_chroma(c, bit_depth);
++}
++#endif
+--- a/libavcodec/h264dsp.c
++++ b/libavcodec/h264dsp.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... encoder/decoder
+  * Copyright (c) 2003-2010 Michael Niedermayer <michaelni@gmx.at>
+@@ -37,6 +38,11 @@
+ 
+ #define BIT_DEPTH 8
+ #include "h264dsp_template.c"
++#ifdef BENCH_FF_SIMD_HOOKS
++void bench_ff_simd_ref_dsp(H264DSPContext *c, int bit_depth, int chroma_format_idc);
++void bench_ff_simd_init_dsp(H264DSPContext *c, int bit_depth, int chroma_format_idc);
++#define ff_h264dsp_init bench_ff_simd_ref_dsp
++#endif
+ #undef BIT_DEPTH
+ 
+ #define BIT_DEPTH 9
+@@ -168,3 +174,13 @@ av_cold void ff_h264dsp_init(H264DSPContext *c, const int bit_depth,
+     ff_h264dsp_init_loongarch(c, bit_depth, chroma_format_idc);
+ #endif
+ }
++
++#ifdef BENCH_FF_SIMD_HOOKS
++#undef ff_h264dsp_init
++av_cold void ff_h264dsp_init(H264DSPContext *c, int bit_depth, int chroma_format_idc)
++{
++    bench_ff_simd_ref_dsp(c, bit_depth, chroma_format_idc);
++    if (bit_depth == 8)
++        bench_ff_simd_init_dsp(c, bit_depth, chroma_format_idc);
++}
++#endif

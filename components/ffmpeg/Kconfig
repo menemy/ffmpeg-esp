@@ -1,0 +1,74 @@
+menu "FFmpeg decoder library"
+
+config FFMPEG_ESP_PIE
+    bool "Enable target PIE decoder kernels"
+    default y
+    depends on IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S3 || (IDF_TARGET_ESP32S31 && !FREERTOS_UNICORE && ESP_MAIN_TASK_AFFINITY_CPU1)
+
+choice FFMPEG_ESP_OPTIMIZATION
+    prompt "FFmpeg compiler optimization"
+    default FFMPEG_ESP_OPT_O2
+
+config FFMPEG_ESP_OPT_O2
+    bool "Optimize for speed (-O2)"
+
+config FFMPEG_ESP_OPT_OS
+    bool "Optimize for size (-Os)"
+
+config FFMPEG_ESP_OPT_O3
+    bool "Enable additional speed optimizations (-O3)"
+
+endchoice
+
+config FFMPEG_ESP_P4_MPEG2_FAST_PATHS
+    bool "Use additional ESP32-P4 MPEG-2 prediction and slice paths"
+    default n
+    depends on IDF_TARGET_ESP32P4 && FFMPEG_ESP_PIE
+    help
+        Enable full-pixel prediction, vertical half-pixel put and slice
+        start-code scanning. Measurements cover these paths together in
+        larger builds. A 1280x720 stream decoded faster and a 720x576
+        stream decoded slower.
+
+config FFMPEG_ESP_THREADS
+    int "Maximum configured decoder workers"
+    range 1 1 if FREERTOS_UNICORE || (IDF_TARGET_ESP32S31 && FFMPEG_ESP_PIE)
+    range 1 2
+    default 1
+    help
+        With two workers, set the AVCodecContext thread_count to two
+        before opening it. Each worker needs a 48 KiB stack.
+
+config FFMPEG_ESP_ALLOC_THRESHOLD
+    bool "Prefer PSRAM for allocations of 32 KiB or more"
+    depends on SPIRAM && !(IDF_TARGET_ESP32P4 && FFMPEG_ESP_PIE)
+    default y
+
+config FFMPEG_ESP_ALLOC_THRESHOLD_BYTES
+    int
+    default 32768
+
+config FFMPEG_ESP_ALLOC_SIMD
+    bool
+    default y if IDF_TARGET_ESP32P4 && FFMPEG_ESP_PIE
+
+config FFMPEG_ESP_S3_H264
+    bool "Use the measured S3 H.264 decoder configuration"
+    default n
+    depends on IDF_TARGET_ESP32S3 && FFMPEG_ESP_PIE && FFMPEG_ESP_THREADS = 1 && SPIRAM
+    help
+        Place hot H.264 reconstruction, CABAC, deblocking and motion compensation
+        routines in internal instruction RAM and the CABAC tables in internal data
+        RAM. Enable S3 kernels for 16-pixel-wide copies and vertical half-sample
+        filters on PSRAM frames. In the CRC application, .iram0.text grows by
+        40,972 bytes compared with the default ESP32-S3 build.
+
+config FFMPEG_ESP_S31_H264
+    bool "Use the measured S31 H.264 decoder configuration"
+    depends on IDF_TARGET_ESP32S31 && !FFMPEG_ESP_PIE && FFMPEG_ESP_THREADS = 2
+    depends on SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY && FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    help
+        Enable the scalar H.264 paths and place selected CABAC and qpel routines
+        in IRAM. Decoder tables and the two worker stacks use external RAM.
+
+endmenu

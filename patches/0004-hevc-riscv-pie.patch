@@ -1,0 +1,1142 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_filter_rows.S
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++/* QACC extraction follows the H.264 raw six-tap filter. HEVC's coefficients
++ * sum to 64, so restoring the unsigned sample bias adds 64 * 128. */
++    .text
++    .align 2
++    .global bench_hevc_hfilter_row
++    .type bench_hevc_hfilter_row,@function
++bench_hevc_hfilter_row:
++    esp.vld.128.ip q7, a2, 0
++    la t3, .Lcenter
++    esp.vldbc.8.ip q6, t3, 0
++    la t3, .Lbias
++    esp.vldbc.16.ip q5, t3, 0
++    addi sp, sp, -64
++    .macro tap index
++    esp.vsmulas.s8.qacc q0, q7, \index
++    esp.srci.2q q1, q0, 0
++    .endm
++1:  esp.vld.128.ip q0, a1, 16
++    esp.vld.128.ip q1, a1, 0
++    esp.xorq q0, q0, q6
++    esp.xorq q1, q1, q6
++    esp.zero.qacc
++    tap 0
++    tap 1
++    tap 2
++    esp.vsmulas.s8.qacc q0, q7, 3
++    li t0, 4
++    beq a4, t0, 2f
++    esp.srci.2q q1, q0, 0
++    tap 4
++    tap 5
++    tap 6
++    esp.vsmulas.s8.qacc q0, q7, 7
++2:  mv t3, sp
++    esp.st.qacc.l.l.128.ip t3, 16
++    esp.st.qacc.l.h.128.ip t3, 16
++    esp.st.qacc.h.l.128.ip t3, 16
++    esp.st.qacc.h.h.128.ip t3, 0
++    mv t3, sp
++    esp.vld.128.ip q0, t3, 16
++    esp.vld.128.ip q1, t3, 16
++    esp.vld.128.ip q2, t3, 16
++    esp.vld.128.ip q3, t3, 0
++    esp.vunzip.16 q0, q1
++    esp.vunzip.16 q2, q3
++    esp.vadd.s16 q0, q0, q5
++    esp.vadd.s16 q2, q2, q5
++    esp.vst.128.ip q0, a0, 16
++    esp.vst.128.ip q2, a0, 16
++    addi a3, a3, -16
++    bgtz a3, 1b
++    addi sp, sp, 64
++    ret
++    .size bench_hevc_hfilter_row, .-bench_hevc_hfilter_row
++
++    .section .rodata
++    .balign 16
++.Lcenter:
++    .byte 128
++    .balign 2
++.Lbias:
++    .half 8192
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_filters.c
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "hevc_filters.h"
++#include <string.h>
++#include "simd.h"
++
++bool bench_hevc_filter_stack_ok(void)
++{
++    return bench_pie_stack_ok();
++}
++
++void bench_hevc_hfilter_row(int16_t *dst, const uint8_t *row, const int8_t *coeff,
++                            int width, int taps);
++
++void bench_hevc_hfilter(int16_t *dst, ptrdiff_t dst_pitch, const uint8_t *src,
++                       ptrdiff_t stride, int width, int rows, const int8_t *filter, int taps)
++{
++    _Alignas(16) int8_t coeff[16] = {0};
++    _Alignas(16) uint8_t row[80] = {0}; // 64 pixels and one final vector load
++    memcpy(coeff, filter, taps);
++    for (int y = 0; y < rows; ++y) {
++        memcpy(row, src, width + taps - 1);
++        bench_hevc_hfilter_row(dst, row, coeff, width, taps);
++        dst += dst_pitch;
++        src += stride;
++    }
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_filters.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++bool bench_hevc_filter_stack_ok(void);
++#include <stddef.h>
++
++// The intermediate buffer has 16-byte alignment and room for complete 16-lane
++// groups at the end of each row. src points to the first tap of pixel zero.
++void bench_hevc_hfilter(int16_t *dst, ptrdiff_t dst_pitch, const uint8_t *src,
++                       ptrdiff_t stride, int width, int rows, const int8_t *filter, int taps);
++// Four adjacent columns, with aligned 4-byte accesses and positive row stride.
++// flags bits 0/1 enable p/q writes, bits 2/3 enable their second pixels.
++void bench_hevc_weak4(uint8_t *pix, ptrdiff_t stride, int tc, unsigned flags);
++int bench_hevc_filters_selftest(void);
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_itx.c
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "hevc_itx.h"
++#include "hevc_pie_memory.h"
++#include "simd.h"
++#include "libavcodec/hevc/dsp.h"
++#include <stdint.h>
++#include <string.h>
++
++extern const int8_t (*const ff_bench_hevc_transform)[32];
++void bench_hevc_itx_line(int16_t *out, const int16_t *in, const int8_t *matrix,
++                         int matrix_stride, int size, int terms, int shift);
++
++#if defined(BENCH_FF_HEVC_ITX_ZERO_FILL) || defined(BENCH_FF_HEVC_ITX_DC_FILL)
++void bench_hevc_itx_fill(int16_t *out, const int16_t *value, int n);
++#endif
++
++#ifndef BENCH_FF_HEVC_ITX_BOUND_FIRST
++#define BENCH_FF_HEVC_ITX_BOUND_FIRST 0
++#endif
++#ifndef BENCH_FF_HEVC_ITX_BOUND_SECOND
++#define BENCH_FF_HEVC_ITX_BOUND_SECOND 0
++#endif
++#if BENCH_FF_HEVC_ITX_BOUND_FIRST || BENCH_FF_HEVC_ITX_BOUND_SECOND
++int bench_hevc_itx_active_rows(const int16_t *block, int width);
++#endif
++
++#ifndef BENCH_FF_HEVC_ITX_STRIPE_FIRST
++#define BENCH_FF_HEVC_ITX_STRIPE_FIRST 0
++#endif
++#ifndef BENCH_FF_HEVC_ITX_STRIPE_SECOND
++#define BENCH_FF_HEVC_ITX_STRIPE_SECOND 0
++#endif
++#if BENCH_FF_HEVC_ITX_STRIPE_FIRST || BENCH_FF_HEVC_ITX_STRIPE_SECOND
++int bench_hevc_itx_stripe_rows(const int16_t *stripe, int width);
++#endif
++
++#ifdef BENCH_FF_HEVC_ITX_EMPTY_STRIPE
++void bench_hevc_itx_zero_stripe(int16_t *out, int width);
++#endif
++
++// Rows are input frequencies, columns are spatial outputs. Pad to one PIE load.
++static const _Alignas(16) int8_t dst4_matrix[4][16] = {
++    {29, 55, 74, 84}, {74, 74, 0, -74},
++    {84, -29, -74, 55}, {55, -84, 74, -29},
++};
++
++// These options apply independently to the two DCT passes. DST4 keeps its original packing.
++#ifndef BENCH_FF_HEVC_PACK_FIRST
++#define BENCH_FF_HEVC_PACK_FIRST 0
++#endif
++#ifndef BENCH_FF_HEVC_PACK_SECOND
++#define BENCH_FF_HEVC_PACK_SECOND 0
++#endif
++
++// Bits mark frequencies consumed by the nested FFmpeg butterflies. At N=32
++// an even frequency k survives if k is divisible by four or k/2 < end/2.
++static uint32_t frequency_mask(int n, int end)
++{
++    if (n == 4 || end >= n)
++        return UINT32_MAX;
++    unsigned limit = end > 0 ? (unsigned)end : 0;
++    uint32_t low = (UINT32_C(1) << limit) - 1;
++    uint32_t even = UINT32_C(0x55555555);
++    if (n == 32) {
++        uint32_t low_even = (UINT32_C(1) << (limit & ~1u)) - 1;
++        even = UINT32_C(0x11111111) | (low_even & UINT32_C(0x44444444));
++    }
++    return even | (low & UINT32_C(0xaaaaaaaa));
++}
++
++static int pack_sparse_line(int16_t *packed, const int16_t *src, int n, uint32_t mask, int terms)
++{
++    while (terms && (!(mask & (UINT32_C(1) << (terms - 1))) || !src[(terms - 1)*n]))
++        --terms;
++    if (mask == UINT32_MAX) {
++        for (int k = 0; k < terms; ++k)
++            packed[k] = src[k*n];
++    } else {
++        for (int k = 0; k < terms; ++k)
++            packed[k] = mask & (UINT32_C(1) << k) ? src[k*n] : 0;
++    }
++    // The PIE line consumes MACs in groups of four, with eight aligned
++    // int16 lanes available for each vector load.
++    for (int k = terms; k < ((terms + 3) & ~3); ++k)
++        packed[k] = 0;
++    return terms;
++}
++
++static int pack_full_line(int16_t *packed, const int16_t *s, int n, int end)
++{
++    if (end >= n || n == 4) {
++        for (int k = 0; k < n; ++k) packed[k] = s[k*n];
++    } else {
++        // Same frequency bounds as TR_8/16/32. The nested 4- and 8-point
++        // butterflies still consume their even terms when end is small.
++        for (int k = 0; k < n; ++k) {
++            int keep = k < end;
++            if (!(k & 1))
++                keep = n != 32 || !(k & 3) || k/2 < end/2;
++            packed[k] = keep ? s[k*n] : 0;
++        }
++    }
++    int terms = n;
++    while (terms && !packed[terms-1]) --terms;
++    return terms;
++}
++
++static void transform_pass(int16_t *out, const int16_t *in, int n, int end,
++                           int shift, const int8_t *matrix, int matrix_stride, bool sparse)
++{
++    _Alignas(16) int16_t packed[32] = {0}, result[32];
++    bool direct = bench_hevc_pie_data_ok(out);
++    uint32_t mask = sparse ? frequency_mask(n, end) : 0;
++    int active_rows = n;
++#if BENCH_FF_HEVC_ITX_STRIPE_FIRST || BENCH_FF_HEVC_ITX_STRIPE_SECOND
++    int stripe_rows[4];
++    bool by_stripe = n >= 16 && sparse && !((uintptr_t)in & 15) && bench_hevc_pie_data_ok(in) &&
++                     (shift == 7 ? BENCH_FF_HEVC_ITX_STRIPE_FIRST : BENCH_FF_HEVC_ITX_STRIPE_SECOND);
++    if (by_stripe) {
++        for (int col = 0; col < n; col += 8)
++            stripe_rows[col / 8] = bench_hevc_itx_stripe_rows(in + col, n);
++    }
++#elif BENCH_FF_HEVC_ITX_BOUND_FIRST || BENCH_FF_HEVC_ITX_BOUND_SECOND
++    const bool by_stripe = false;
++#endif
++#if BENCH_FF_HEVC_ITX_BOUND_FIRST || BENCH_FF_HEVC_ITX_BOUND_SECOND
++    if (!by_stripe && (shift == 7 ? BENCH_FF_HEVC_ITX_BOUND_FIRST : BENCH_FF_HEVC_ITX_BOUND_SECOND) &&
++        sparse && n >= 8 && !((uintptr_t)in & 15) && bench_hevc_pie_data_ok(in))
++        active_rows = bench_hevc_itx_active_rows(in, n);
++#endif
++    for (int col = 0; col < n; ++col) {
++#if BENCH_FF_HEVC_ITX_STRIPE_FIRST || BENCH_FF_HEVC_ITX_STRIPE_SECOND
++        if (by_stripe)
++            active_rows = stripe_rows[col / 8];
++#endif
++#ifdef BENCH_FF_HEVC_ITX_EMPTY_STRIPE
++        if (by_stripe && shift == 7 && !active_rows && direct && !((uintptr_t)(out + col*n) & 15)) {
++            /* Eight zero columns become eight contiguous output lines. The
++             * regular loop tightens the frequency mask after columns 4, 8,
++             * 12, ... . The first stripe crosses one boundary, later ones two. */
++            bench_hevc_itx_zero_stripe(out + col*n, n);
++            if (end < n) {
++                end -= col ? 8 : 4;
++                mask = frequency_mask(n, end);
++            }
++            col += 7;
++            continue;
++        }
++#endif
++        const int16_t *s = in + col;
++        int terms = sparse ? pack_sparse_line(packed, s, n, mask, active_rows) : pack_full_line(packed, s, n, end);
++        int16_t *d = out + col*n;
++        if (!terms) {
++#ifdef BENCH_FF_HEVC_ITX_ZERO_FILL
++            if (n >= 8 && direct && !((uintptr_t)d & 15))
++                bench_hevc_itx_fill(d, NULL, n);
++            else
++#endif
++                memset(d, 0, n*sizeof(*d));
++#ifdef BENCH_FF_HEVC_ITX_DC_FILL
++        } else if (terms == 1 && n >= 8 && direct && !((uintptr_t)d & 15)) {
++            // Each DCT DC weight is 64. Both supported shifts fit in s16
++            // after rounding, even at the two extremes of the input range.
++            packed[0] = (64 * packed[0] + (1 << (shift - 1))) >> shift;
++            bench_hevc_itx_fill(d, packed, n);
++#endif
++        } else {
++            bool vector_dst = direct && !((uintptr_t)d & (n == 4 ? 7u : 15u));
++            bench_hevc_itx_line(vector_dst ? d : result, packed, matrix, matrix_stride,
++                                n, terms, shift);
++            if (!vector_dst) memcpy(d, result, n*sizeof(*d));
++        }
++        if (shift == 7 && end < n && col && !(col & 3)) {
++            end -= 4;
++            if (sparse)
++                mask = frequency_mask(n, end);
++        }
++    }
++}
++
++static void idct(int16_t *coeffs, int n, int limit)
++{
++    if (!bench_pie_stack_ok() || !bench_ff_simd_core_ok()) {
++        bench_hevc_idct_scalar(coeffs, n, limit);
++        return;
++    }
++    _Alignas(16) int16_t tmp[32*32];
++    int limit1 = limit >= n-4 ? n : limit+4;
++    const int8_t *matrix = &ff_bench_hevc_transform[0][0];
++    int stride = (32/n)*32;
++    transform_pass(tmp, coeffs, n, limit1, 7, matrix, stride, BENCH_FF_HEVC_PACK_FIRST);
++    transform_pass(coeffs, tmp, n, limit, 12, matrix, stride, BENCH_FF_HEVC_PACK_SECOND);
++}
++
++#define IDCT(N) static void idct##N(int16_t *c, int limit) { idct(c, N, limit); }
++IDCT(4)
++IDCT(8)
++IDCT(16)
++IDCT(32)
++#undef IDCT
++
++static void dst4(int16_t *c)
++{
++    if (!bench_pie_stack_ok() || !bench_ff_simd_core_ok()) {
++        bench_hevc_dst4_scalar(c);
++        return;
++    }
++    _Alignas(16) int16_t tmp[16];
++    transform_pass(tmp, c, 4, 4, 7, &dst4_matrix[0][0], 16, false);
++    transform_pass(c, tmp, 4, 4, 12, &dst4_matrix[0][0], 16, false);
++}
++
++void bench_hevc_itx_install(HEVCDSPContext *dsp, unsigned mask)
++{
++#ifdef BENCH_FF_HEVC_ITX_S31
++    if (!bench_ff_simd_core_ok() || !bench_hevc_pie_data_ok(ff_bench_hevc_transform) ||
++        !bench_hevc_pie_data_ok(&mask))
++        return;
++#endif
++    static void (*const transforms[])(int16_t *, int) = {idct4, idct8, idct16, idct32};
++    for (int i = 0; i < 4; ++i)
++        if (mask & (1u << i)) dsp->idct[i] = transforms[i];
++    if (mask & 16) dsp->transform_4x4_luma = dst4;
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_itx.h
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#pragma once
++
++#include <stdint.h>
++struct HEVCDSPContext;
++void bench_hevc_idct_scalar(int16_t *c, int n, int limit);
++void bench_hevc_dst4_scalar(int16_t *c);
++// Bits 0..3 select IDCT 4, 8, 16, 32. Bit 4 selects the 4x4 intra luma DST.
++void bench_hevc_itx_install(struct HEVCDSPContext *dsp, unsigned mask);
++void bench_hevc_itx_probe_install(struct HEVCDSPContext *dsp);
++int bench_hevc_itx_selftest(void);
++int bench_hevc_itx_report(void);
++int bench_hevc_itx_select(unsigned candidates);
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_itx_line.S
+@@ -0,0 +1,122 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++/* Eight output elements in QACC. Each MAC uses one signed packed coefficient
++ * and eight weights from FFmpeg's matrix. Both passes round and saturate
++ * exactly once. Input is aligned and padded, including a four-term tail. */
++    .text
++    .align 2
++    .global bench_hevc_itx_line
++    .type bench_hevc_itx_line,@function
++bench_hevc_itx_line:
++    la t3, .Lround7
++    li t0, 7
++    beq a6, t0, 1f
++    addi t3, t3, 16
++1:  mv t6, a6
++#ifdef BENCH_FF_HEVC_ITX_ONE
++    li t0, 1
++    beq a5, t0, .Lone
++#endif
++#ifdef BENCH_FF_HEVC_ITX_TWO
++    li t0, 2
++    beq a5, t0, .Ltwo
++#endif
++    li t1, 0                      /* output position */
++    .macro mac weights, lane
++    esp.vldext.s8.xp q0, q1, t4, a3
++    esp.vsmulas.s16.qacc \weights, q6, \lane
++    .endm
++    .macro dot weights
++    esp.ldqa.s16.128.ip t3, 0
++    mv t5, a1
++    mv t2, a5
++.Lterms\@:
++    esp.vld.128.ip q6, t5, 16
++    mac \weights, 0
++    mac \weights, 1
++    mac \weights, 2
++    mac \weights, 3
++    addi t2, t2, -4
++    blez t2, .Lemit
++    mac \weights, 4
++    mac \weights, 5
++    mac \weights, 6
++    mac \weights, 7
++    addi t2, t2, -4
++    bgtz t2, .Lterms\@
++    j .Lemit
++    .endm
++.Loutputs:
++    andi t0, t1, -16
++    add t4, a2, t0
++    andi t0, t1, 8
++    bnez t0, .Lhigh
++    dot q0
++.Lhigh:
++    dot q1
++.Lemit:
++    esp.srcmb.s16.qacc q2, t6, 1
++    li t0, 4
++    beq a4, t0, .Lfour
++    esp.vst.128.ip q2, a0, 16
++    addi t1, t1, 8
++    blt t1, a4, .Loutputs
++    ret
++.Lfour:
++    esp.vst.l.64.ip q2, a0, 0
++    ret
++
++#if defined(BENCH_FF_HEVC_ITX_ONE) || defined(BENCH_FF_HEVC_ITX_TWO)
++    /* vldext supplies sixteen matrix weights in two registers. Reuse both
++     * halves while the packed input and its one or two frequencies are live. */
++    .macro short_dot low, second, terms
++    esp.ldqa.s16.128.ip t3, 0
++    esp.vsmulas.s16.qacc \low, q6, 0
++    .if \terms == 2
++    esp.vsmulas.s16.qacc \second, q6, 1
++    .endif
++    esp.srcmb.s16.qacc q2, t6, 1
++    .endm
++
++    .macro short_line terms
++    esp.vld.128.ip q6, a1, 0
++.Lshort_group\@:
++    mv t4, a2
++    esp.vldext.s8.xp q0, q1, t4, a3
++    .if \terms == 2
++    esp.vldext.s8.xp q3, q4, t4, a3
++    .endif
++    short_dot q0, q3, \terms
++    li t0, 4
++    beq a4, t0, .Lfour
++    esp.vst.128.ip q2, a0, 16
++    addi a4, a4, -8
++    beqz a4, .Lshort_done
++    short_dot q1, q4, \terms
++    esp.vst.128.ip q2, a0, 16
++    addi a2, a2, 16
++    addi a4, a4, -8
++    bnez a4, .Lshort_group\@
++    ret
++    .endm
++#ifdef BENCH_FF_HEVC_ITX_ONE
++.Lone:
++    short_line 1
++#endif
++#ifdef BENCH_FF_HEVC_ITX_TWO
++.Ltwo:
++    short_line 2
++#endif
++.Lshort_done:
++    ret
++#endif
++    .size bench_hevc_itx_line, .-bench_hevc_itx_line
++#ifdef BENCH_FF_HEVC_ITX_S31
++    .section .dram1.hevc_itx_round,"a",@progbits
++#else
++    .section .rodata
++#endif
++    .balign 16
++.Lround7:
++    .fill 8, 2, 64
++    .fill 8, 2, 2048
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_pie_memory.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#pragma once
++#include <stdbool.h>
++#ifdef ESP_PLATFORM
++#include "esp_memory_utils.h"
++#endif
++
++static inline bool bench_hevc_pie_data_ok(const void *ptr)
++{
++#ifdef ESP_PLATFORM
++    // The P4's RTC RAM and SPM cannot serve 128-bit loads or stores.
++    return esp_ptr_in_dram(ptr) || esp_ptr_external_ram(ptr);
++#else
++    (void)ptr;
++    return true;
++#endif
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_sao.c
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include "hevc_sao.h"
++#include "hevc_pie_memory.h"
++#include "simd.h"
++#include "libavcodec/avcodec.h"
++#include "libavcodec/hevc/dsp.h"
++
++void bench_hevc_sao_row(uint8_t *dst, const uint8_t *center, const uint8_t *a,
++                        const uint8_t *b, const uint8_t *magnitude, int width);
++
++bool bench_hevc_sao_edge(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
++                         const int16_t *offsets, int eo, int w, int h)
++{
++    // HEVC supplies aligned, padded scratch rows for the 8-bit edge classifier.
++    // Partial CTBs and unusual destination strides use the original C routine.
++    if (w < 16 || ((w | stride | (uintptr_t)dst | (uintptr_t)src) & 15))
++        return false;
++    if (!bench_pie_stack_ok() || !bench_hevc_pie_data_ok(src) || !bench_hevc_pie_data_ok(dst))
++        return false;
++    enum { pitch = 2 * MAX_PB_SIZE + AV_INPUT_BUFFER_PADDING_SIZE };
++    static const int delta[4] = {1, pitch, pitch + 1, pitch - 1};
++    const uint8_t magnitude[5] = {offsets[1], offsets[2], -offsets[3], -offsets[4], 255};
++    for (int y = 0; y < h; ++y) {
++        bench_hevc_sao_row(dst, src, src - delta[eo], src + delta[eo], magnitude, w);
++        src += pitch;
++        dst += stride;
++    }
++    return true;
++}
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_sao.h
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++bool bench_hevc_sao_edge(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
++                         const int16_t *offsets, int eo, int w, int h);
++int bench_hevc_sao_selftest(void);
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_sao_row.S
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++    .text
++    .align 2
++    .global bench_hevc_sao_row
++    .type bench_hevc_sao_row,@function
++/* a0=aligned dst, a1=aligned center, a2/a3=padded neighbors, a4=offsets, a5=width. */
++bench_hevc_sao_row:
++    .macro neighbor reg, ptr
++    esp.ld.128.usar.ip \reg, \ptr, 16
++    esp.ld.128.usar.ip q3, \ptr, 0
++    esp.src.q \reg, \reg, q3
++    .endm
++1:  esp.vld.128.ip q0, a1, 16
++    neighbor q1, a2
++    neighbor q2, a3
++    esp.vmin.u8 q3, q1, q2
++    esp.vmax.u8 q4, q1, q2
++    esp.vcmp.lt.u8 q1, q0, q3   /* strict valley */
++    esp.vcmp.lt.u8 q2, q4, q0   /* strict peak */
++    esp.vcmp.lt.u8 q5, q0, q4
++    esp.vcmp.lt.u8 q6, q3, q0
++    esp.andq q7, q5, q6         /* strictly between neighbors */
++    esp.xorq q5, q5, q7
++    esp.xorq q6, q6, q7
++    esp.xorq q5, q5, q1        /* tied with lower neighbor */
++    esp.xorq q6, q6, q2        /* tied with upper neighbor */
++    esp.vldbc.8.ip q3, a4, 1
++    esp.andq q1, q1, q3
++    esp.vldbc.8.ip q3, a4, 1
++    esp.andq q5, q5, q3
++    esp.orq q1, q1, q5         /* positive offset */
++    esp.vldbc.8.ip q3, a4, 1
++    esp.andq q6, q6, q3
++    esp.vldbc.8.ip q3, a4, 1
++    esp.andq q2, q2, q3
++    esp.orq q2, q2, q6         /* magnitude of negative offset */
++    esp.vldbc.8.ip q3, a4, 0
++    esp.xorq q3, q3, q1
++    esp.vmin.u8 q0, q0, q3     /* clamp before arithmetic */
++    esp.vadd.u8 q0, q0, q1
++    esp.vmax.u8 q0, q0, q2
++    esp.vsub.u8 q0, q0, q2
++    esp.vst.128.ip q0, a0, 16
++    addi a4, a4, -4
++    addi a5, a5, -16
++    bnez a5, 1b
++    ret
++    .size bench_hevc_sao_row, .-bench_hevc_sao_row
+--- /dev/null
++++ b/esp-idf/riscv_pie/hevc_weak4.S
+@@ -0,0 +1,120 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Copyright (c) 2026 Maksim Nagaev */
++/* Four nearby samples in one word. Widen the four low bytes to s32. */
++    .text
++    .macro load4 reg, addr
++    lw t4, 0(\addr)
++    esp.zero.q \reg
++    esp.movi.32.q \reg, t4, 0
++    esp.zero.q q7
++    esp.vzip.8 \reg, q7
++    esp.zero.q q7
++    esp.vzip.16 \reg, q7
++    .endm
++    .macro broadcast reg, offset
++    addi t3, sp, \offset
++    esp.vldbc.32.ip \reg, t3, 0
++    .endm
++    .macro shift reg, amount, direction
++    li t4, \amount
++    esp.movx.w.sar t4
++    esp.v\direction\().s32 \reg, \reg
++    .endm
++    .macro store4 reg, addr
++    esp.zero.q q7
++    esp.vmax.s32 \reg, \reg, q7
++    broadcast q7, 28
++    esp.vmin.s32 \reg, \reg, q7
++    esp.vunzip.16 \reg, q7
++    esp.vunzip.8 \reg, q7
++    esp.movi.32.a \reg, t4, 0
++    sw t4, 0(\addr)
++    .endm
++    .macro secondary center, near, outer_addr, near_addr, delta_op
++    load4 q6, \outer_addr
++    esp.vadd.s32 q6, q6, \center
++    broadcast q7, 24
++    esp.vadd.s32 q6, q6, q7
++    shift q6, 1, sr
++    esp.vsub.s32 q6, q6, \near
++    esp.v\delta_op\().s32 q6, q6, q4
++    shift q6, 1, sr
++    broadcast q7, 8
++    esp.vmax.s32 q6, q6, q7
++    broadcast q7, 12
++    esp.vmin.s32 q6, q6, q7
++    esp.andq q6, q6, q5
++    esp.vadd.s32 q6, q6, \near
++    store4 q6, \near_addr
++    .endm
++    .align 2
++    .global bench_hevc_weak4
++    .type bench_hevc_weak4,@function
++bench_hevc_weak4:
++    addi sp, sp, -32
++    neg t4, a2
++    sw t4, 0(sp)
++    sw a2, 4(sp)
++    srli t4, a2, 1
++    sw t4, 12(sp)
++    neg t4, t4
++    sw t4, 8(sp)
++    li t4, 10
++    mul t4, t4, a2
++    sw t4, 16(sp)
++    neg t4, t4
++    sw t4, 20(sp)
++    li t4, 1
++    sw t4, 24(sp)
++    li t4, 255
++    sw t4, 28(sp)
++
++    sub a4, a0, a1     /* p0 */
++    sub a5, a4, a1     /* p1 */
++    add a6, a0, a1     /* q1 */
++    load4 q0, a5
++    load4 q1, a4
++    load4 q2, a0
++    load4 q3, a6
++    esp.vsub.s32 q4, q2, q1
++    esp.vsub.s32 q5, q3, q0
++    /* 9 * (q0 - p0) - 3 * (q1 - p1) + 8. */
++    esp.vadd.s32 q6, q5, q5
++    esp.vadd.s32 q5, q5, q6
++    esp.vsub.s32 q5, q4, q5
++    shift q4, 3, sl
++    esp.vadd.s32 q4, q4, q5
++    broadcast q7, 24
++    shift q7, 3, sl
++    esp.vadd.s32 q4, q4, q7
++    shift q4, 4, sr
++    broadcast q7, 16
++    esp.vcmp.lt.s32 q5, q4, q7
++    broadcast q7, 20
++    esp.vcmp.lt.s32 q6, q7, q4
++    esp.andq q5, q5, q6
++    broadcast q7, 0
++    esp.vmax.s32 q4, q4, q7
++    broadcast q7, 4
++    esp.vmin.s32 q4, q4, q7
++    esp.andq q4, q4, q5
++
++    andi t4, a3, 1
++    beqz t4, 2f
++    andi t4, a3, 4
++    beqz t4, 1f
++    sub a7, a5, a1
++    secondary q1, q0, a7, a5, add
++1:  esp.vadd.s32 q6, q1, q4
++    store4 q6, a4
++2:  andi t4, a3, 2
++    beqz t4, 4f
++    andi t4, a3, 8
++    beqz t4, 3f
++    add a7, a6, a1
++    secondary q2, q3, a7, a6, sub
++3:  esp.vsub.s32 q6, q2, q4
++    store4 q6, a0
++4:  addi sp, sp, 32
++    ret
++    .size bench_hevc_weak4, .-bench_hevc_weak4
+--- a/libavcodec/h26x/h2656_inter_template.c
++++ b/libavcodec/h26x/h2656_inter_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * inter prediction template for HEVC/VVC
+  *
+@@ -124,22 +125,35 @@ static void FUNC(put_luma_v)(int16_t *dst, const uint8_t *_src, const ptrdiff_t
+     }
+ }
+ 
++static av_always_inline void FUNC(luma_h_first_pass)(int16_t *tmp, const pixel *src,
++    ptrdiff_t src_stride, int width, int rows, const int8_t *filter)
++{
++#ifdef HEVC_PIE_FIRST_PASS
++    if (width >= 8 && bench_hevc_filter_stack_ok()) {
++        bench_hevc_hfilter(tmp, MAX_PB_SIZE, src - LUMA_EXTRA_BEFORE, src_stride,
++                           width, rows, filter, 8);
++        return;
++    }
++#endif
++    for (int y = 0; y < rows; y++) {
++        for (int x = 0; x < width; x++)
++            tmp[x] = LUMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
++        src += src_stride;
++        tmp += MAX_PB_SIZE;
++    }
++}
++
+ static void FUNC(put_luma_hv)(int16_t *dst, const uint8_t *_src, const ptrdiff_t _src_stride,
+     const int height, const int8_t *hf, const int8_t *vf, const int width)
+ {
+-    int16_t tmp_array[(MAX_PB_SIZE + LUMA_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + LUMA_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp                = tmp_array;
+     const pixel *src            = (const pixel*)_src;
+     const ptrdiff_t src_stride  = _src_stride / sizeof(pixel);
+     const int8_t *filter        = hf;
+ 
+     src   -= LUMA_EXTRA_BEFORE * src_stride;
+-    for (int y = 0; y < height + LUMA_EXTRA; y++) {
+-        for (int x = 0; x < width; x++)
+-            tmp[x] = LUMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += src_stride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(luma_h_first_pass)(tmp, src, src_stride, width, height + LUMA_EXTRA, filter);
+ 
+     tmp    = tmp_array + LUMA_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = vf;
+@@ -208,7 +222,7 @@ static void FUNC(put_uni_luma_hv)(uint8_t *_dst, const ptrdiff_t _dst_stride,
+     const uint8_t *_src, const ptrdiff_t _src_stride,
+     const int height, const int8_t *hf, const int8_t *vf, const int width)
+ {
+-    int16_t tmp_array[(MAX_PB_SIZE + LUMA_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + LUMA_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp                = tmp_array;
+     const pixel *src            = (const pixel*)_src;
+     pixel *dst                  = (pixel *)_dst;
+@@ -223,12 +237,7 @@ static void FUNC(put_uni_luma_hv)(uint8_t *_dst, const ptrdiff_t _dst_stride,
+ #endif
+ 
+     src   -= LUMA_EXTRA_BEFORE * src_stride;
+-    for (int y = 0; y < height + LUMA_EXTRA; y++) {
+-        for (int x = 0; x < width; x++)
+-            tmp[x] = LUMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += src_stride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(luma_h_first_pass)(tmp, src, src_stride, width, height + LUMA_EXTRA, filter);
+ 
+     tmp    = tmp_array + LUMA_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = vf;
+@@ -300,7 +309,7 @@ static void FUNC(put_uni_luma_w_hv)(uint8_t *_dst,  const ptrdiff_t _dst_stride,
+     const uint8_t *_src, const ptrdiff_t _src_stride, const int height, const int denom,
+     const int wx, const int _ox, const int8_t *hf, const int8_t *vf, const int width)
+ {
+-    int16_t tmp_array[(MAX_PB_SIZE + LUMA_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + LUMA_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp                = tmp_array;
+     const pixel *src            = (const pixel*)_src;
+     pixel *dst                  = (pixel *)_dst;
+@@ -316,12 +325,7 @@ static void FUNC(put_uni_luma_w_hv)(uint8_t *_dst,  const ptrdiff_t _dst_stride,
+ #endif
+ 
+     src   -= LUMA_EXTRA_BEFORE * src_stride;
+-    for (int y = 0; y < height + LUMA_EXTRA; y++) {
+-        for (int x = 0; x < width; x++)
+-            tmp[x] = LUMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += src_stride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(luma_h_first_pass)(tmp, src, src_stride, width, height + LUMA_EXTRA, filter);
+ 
+     tmp    = tmp_array + LUMA_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = vf;
+@@ -369,10 +373,28 @@ static void FUNC(put_chroma_v)(int16_t *dst, const uint8_t *_src, const ptrdiff_
+     }
+ }
+ 
++static av_always_inline void FUNC(chroma_h_first_pass)(int16_t *tmp, const pixel *src,
++    ptrdiff_t src_stride, int width, int rows, const int8_t *filter)
++{
++#ifdef HEVC_PIE_FIRST_PASS
++    if (width >= 8 && bench_hevc_filter_stack_ok()) {
++        bench_hevc_hfilter(tmp, MAX_PB_SIZE, src - CHROMA_EXTRA_BEFORE, src_stride,
++                           width, rows, filter, 4);
++        return;
++    }
++#endif
++    for (int y = 0; y < rows; y++) {
++        for (int x = 0; x < width; x++)
++            tmp[x] = CHROMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
++        src += src_stride;
++        tmp += MAX_PB_SIZE;
++    }
++}
++
+ static void FUNC(put_chroma_hv)(int16_t *dst, const uint8_t *_src, const ptrdiff_t _src_stride,
+     const int height, const int8_t *hf, const int8_t *vf, const int width)
+ {
+-    int16_t tmp_array[(MAX_PB_SIZE + CHROMA_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + CHROMA_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp                = tmp_array;
+     const pixel *src            = (const pixel *)_src;
+     const ptrdiff_t src_stride  = _src_stride / sizeof(pixel);
+@@ -380,12 +402,7 @@ static void FUNC(put_chroma_hv)(int16_t *dst, const uint8_t *_src, const ptrdiff
+ 
+     src -= CHROMA_EXTRA_BEFORE * src_stride;
+ 
+-    for (int y = 0; y < height + CHROMA_EXTRA; y++) {
+-        for (int x = 0; x < width; x++)
+-            tmp[x] = CHROMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += src_stride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(chroma_h_first_pass)(tmp, src, src_stride, width, height + CHROMA_EXTRA, filter);
+ 
+     tmp    = tmp_array + CHROMA_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = vf;
+@@ -450,7 +467,7 @@ static void FUNC(put_uni_chroma_hv)(uint8_t *_dst, const ptrdiff_t _dst_stride,
+     const uint8_t *_src, const ptrdiff_t _src_stride,
+     const int height, const int8_t *hf, const int8_t *vf, const int width)
+ {
+-    int16_t tmp_array[(MAX_PB_SIZE + CHROMA_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + CHROMA_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp                = tmp_array;
+     const pixel *src            = (const pixel *)_src;
+     pixel *dst                  = (pixel *)_dst;
+@@ -466,12 +483,7 @@ static void FUNC(put_uni_chroma_hv)(uint8_t *_dst, const ptrdiff_t _dst_stride,
+ 
+     src -= CHROMA_EXTRA_BEFORE * src_stride;
+ 
+-    for (int y = 0; y < height + CHROMA_EXTRA; y++) {
+-        for (int x = 0; x < width; x++)
+-            tmp[x] = CHROMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += src_stride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(chroma_h_first_pass)(tmp, src, src_stride, width, height + CHROMA_EXTRA, filter);
+ 
+     tmp    = tmp_array + CHROMA_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = vf;
+@@ -541,7 +553,7 @@ static void FUNC(put_uni_chroma_w_hv)(uint8_t *_dst, ptrdiff_t _dst_stride,
+      const uint8_t *_src, ptrdiff_t _src_stride,  int height, int denom, int wx, int ox,
+      const int8_t *hf, const int8_t *vf, int width)
+ {
+-    int16_t tmp_array[(MAX_PB_SIZE + CHROMA_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + CHROMA_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp                = tmp_array;
+     const pixel *src            = (const pixel *)_src;
+     pixel *dst                  = (pixel *)_dst;
+@@ -557,12 +569,7 @@ static void FUNC(put_uni_chroma_w_hv)(uint8_t *_dst, ptrdiff_t _dst_stride,
+ 
+     src -= CHROMA_EXTRA_BEFORE * src_stride;
+ 
+-    for (int y = 0; y < height + CHROMA_EXTRA; y++) {
+-        for (int x = 0; x < width; x++)
+-            tmp[x] = CHROMA_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += src_stride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(chroma_h_first_pass)(tmp, src, src_stride, width, height + CHROMA_EXTRA, filter);
+ 
+     tmp    = tmp_array + CHROMA_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = vf;
+--- a/libavcodec/hevc/dsp.c
++++ b/libavcodec/hevc/dsp.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * HEVC video decoder
+  *
+@@ -24,7 +25,12 @@
+ 
+ #include "dsp.h"
+ 
+-static const int8_t transform[32][32] = {
++#ifdef BENCH_FF_HEVC_ITX_S31
++#define HEVC_MATRIX_ATTR __attribute__((section(".dram1.hevc_itx_matrix")))
++#else
++#define HEVC_MATRIX_ATTR
++#endif
++_Alignas(16) static const int8_t transform[32][32] HEVC_MATRIX_ATTR = {
+     { 64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
+       64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64 },
+     { 90,  90,  88,  85,  82,  78,  73,  67,  61,  54,  46,  38,  31,  22,  13,   4,
+@@ -91,6 +97,11 @@ static const int8_t transform[32][32] = {
+       90, -90,  88, -85,  82, -78,  73, -67,  61, -54,  46, -38,  31, -22,  13,  -4 },
+ };
+ 
++#ifdef BENCH_FF_HEVC_ITX_TABLE
++#include "riscv_pie/hevc_itx.h"
++const int8_t (*const ff_bench_hevc_transform)[32] = transform;
++#endif
++
+ DECLARE_ALIGNED(16, const int8_t, ff_hevc_epel_filters)[8][4] = {
+     {  0 },
+     { -2, 58, 10, -2},
+@@ -125,6 +136,33 @@ DECLARE_ALIGNED(16, const int8_t, ff_hevc_qpel_filters)[4][16] = {
+ #include "dsp_template.c"
+ #undef BIT_DEPTH
+ 
++#ifdef BENCH_FF_HEVC_ITX_TABLE
++void bench_hevc_idct_scalar(int16_t *c, int n, int limit)
++{
++    switch (n) {
++    case 4: idct_4x4_8(c, limit); break;
++    case 8: idct_8x8_8(c, limit); break;
++    case 16: idct_16x16_8(c, limit); break;
++    case 32: idct_32x32_8(c, limit); break;
++    }
++}
++void bench_hevc_dst4_scalar(int16_t *c)
++{
++    transform_4x4_luma_8(c);
++}
++#endif
++
++#ifdef BENCH_FF_HEVC_SAO
++#include "riscv_pie/hevc_sao.h"
++
++static void sao_edge_pie(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
++                         const int16_t *offsets, int eo, int w, int h)
++{
++    if (!bench_hevc_sao_edge(dst, src, stride, offsets, eo, w, h))
++        sao_edge_filter_8(dst, src, stride, offsets, eo, w, h);
++}
++#endif
++
+ void ff_hevc_dsp_init(HEVCDSPContext *hevcdsp, int bit_depth)
+ {
+ #undef FUNC
+@@ -276,4 +314,16 @@ int i = 0;
+ #elif ARCH_LOONGARCH
+     ff_hevc_dsp_init_loongarch(hevcdsp, bit_depth);
+ #endif
++#ifdef BENCH_FF_HEVC_SAO
++    if (bit_depth == 8)
++        for (int j = 0; j < 5; ++j)
++            hevcdsp->sao_edge_filter[j] = sao_edge_pie;
++#endif
++#ifdef BENCH_FF_HEVC_ITX_PROBE
++    if (bit_depth == 8)
++        bench_hevc_itx_probe_install(hevcdsp);
++#elif defined(BENCH_FF_HEVC_ITX_MASK)
++    if (bit_depth == 8)
++        bench_hevc_itx_install(hevcdsp, BENCH_FF_HEVC_ITX_MASK);
++#endif
+ }
+--- a/libavcodec/hevc/dsp_template.c
++++ b/libavcodec/hevc/dsp_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * HEVC video decoder
+  *
+@@ -26,7 +27,12 @@
+ #include "libavcodec/bit_depth_template.c"
+ #include "dsp.h"
+ #include "libavcodec/h26x/h2656_sao_template.c"
++#if defined(BENCH_FF_HEVC_FILTERS) && BIT_DEPTH == 8
++#include "riscv_pie/hevc_filters.h"
++#define HEVC_PIE_FIRST_PASS 1
++#endif
+ #include "libavcodec/h26x/h2656_inter_template.c"
++#undef HEVC_PIE_FIRST_PASS
+ 
+ static void FUNC(put_pcm)(uint8_t *_dst, ptrdiff_t stride, int width, int height,
+                           GetBitContext *gb, int pcm_bit_depth)
+@@ -495,7 +501,7 @@ static void FUNC(put_hevc_qpel_bi_hv)(uint8_t *_dst, ptrdiff_t _dststride,
+     ptrdiff_t srcstride = _srcstride / sizeof(pixel);
+     pixel *dst          = (pixel *)_dst;
+     ptrdiff_t dststride = _dststride / sizeof(pixel);
+-    int16_t tmp_array[(MAX_PB_SIZE + QPEL_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + QPEL_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp = tmp_array;
+     int shift = 14 + 1 - BIT_DEPTH;
+ #if BIT_DEPTH < 14
+@@ -506,12 +512,7 @@ static void FUNC(put_hevc_qpel_bi_hv)(uint8_t *_dst, ptrdiff_t _dststride,
+ 
+     src   -= QPEL_EXTRA_BEFORE * srcstride;
+     filter = ff_hevc_qpel_filters[mx];
+-    for (y = 0; y < height + QPEL_EXTRA; y++) {
+-        for (x = 0; x < width; x++)
+-            tmp[x] = QPEL_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += srcstride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(luma_h_first_pass)(tmp, src, srcstride, width, height + QPEL_EXTRA, filter);
+ 
+     tmp    = tmp_array + QPEL_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = ff_hevc_qpel_filters[my];
+@@ -590,19 +591,14 @@ static void FUNC(put_hevc_qpel_bi_w_hv)(uint8_t *_dst, ptrdiff_t _dststride,
+     ptrdiff_t srcstride = _srcstride / sizeof(pixel);
+     pixel *dst          = (pixel *)_dst;
+     ptrdiff_t dststride = _dststride / sizeof(pixel);
+-    int16_t tmp_array[(MAX_PB_SIZE + QPEL_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + QPEL_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp = tmp_array;
+     int shift = 14 + 1 - BIT_DEPTH;
+     int log2Wd = denom + shift - 1;
+ 
+     src   -= QPEL_EXTRA_BEFORE * srcstride;
+     filter = ff_hevc_qpel_filters[mx];
+-    for (y = 0; y < height + QPEL_EXTRA; y++) {
+-        for (x = 0; x < width; x++)
+-            tmp[x] = QPEL_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += srcstride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(luma_h_first_pass)(tmp, src, srcstride, width, height + QPEL_EXTRA, filter);
+ 
+     tmp    = tmp_array + QPEL_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = ff_hevc_qpel_filters[my];
+@@ -690,7 +686,7 @@ static void FUNC(put_hevc_epel_bi_hv)(uint8_t *_dst, ptrdiff_t _dststride,
+     pixel *dst          = (pixel *)_dst;
+     ptrdiff_t dststride = _dststride / sizeof(pixel);
+     const int8_t *filter = ff_hevc_epel_filters[mx];
+-    int16_t tmp_array[(MAX_PB_SIZE + EPEL_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + EPEL_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp = tmp_array;
+     int shift = 14 + 1 - BIT_DEPTH;
+ #if BIT_DEPTH < 14
+@@ -701,12 +697,7 @@ static void FUNC(put_hevc_epel_bi_hv)(uint8_t *_dst, ptrdiff_t _dststride,
+ 
+     src -= EPEL_EXTRA_BEFORE * srcstride;
+ 
+-    for (y = 0; y < height + EPEL_EXTRA; y++) {
+-        for (x = 0; x < width; x++)
+-            tmp[x] = EPEL_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += srcstride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(chroma_h_first_pass)(tmp, src, srcstride, width, height + EPEL_EXTRA, filter);
+ 
+     tmp      = tmp_array + EPEL_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = ff_hevc_epel_filters[my];
+@@ -781,19 +772,14 @@ static void FUNC(put_hevc_epel_bi_w_hv)(uint8_t *_dst, ptrdiff_t _dststride,
+     pixel *dst          = (pixel *)_dst;
+     ptrdiff_t dststride = _dststride / sizeof(pixel);
+     const int8_t *filter = ff_hevc_epel_filters[mx];
+-    int16_t tmp_array[(MAX_PB_SIZE + EPEL_EXTRA) * MAX_PB_SIZE];
++    _Alignas(16) int16_t tmp_array[(MAX_PB_SIZE + EPEL_EXTRA) * MAX_PB_SIZE];
+     int16_t *tmp = tmp_array;
+     int shift = 14 + 1 - BIT_DEPTH;
+     int log2Wd = denom + shift - 1;
+ 
+     src -= EPEL_EXTRA_BEFORE * srcstride;
+ 
+-    for (y = 0; y < height + EPEL_EXTRA; y++) {
+-        for (x = 0; x < width; x++)
+-            tmp[x] = EPEL_FILTER(src, 1) >> (BIT_DEPTH - 8);
+-        src += srcstride;
+-        tmp += MAX_PB_SIZE;
+-    }
++    FUNC(chroma_h_first_pass)(tmp, src, srcstride, width, height + EPEL_EXTRA, filter);
+ 
+     tmp      = tmp_array + EPEL_EXTRA_BEFORE * MAX_PB_SIZE;
+     filter = ff_hevc_epel_filters[my];
+@@ -833,7 +819,7 @@ static void FUNC(put_hevc_epel_bi_w_hv)(uint8_t *_dst, ptrdiff_t _dststride,
+ 
+ static void FUNC(hevc_loop_filter_luma)(uint8_t *_pix,
+                                         ptrdiff_t _xstride, ptrdiff_t _ystride,
+-                                        int beta, const int *_tc,
++                                        int beta, const int32_t *_tc,
+                                         const uint8_t *_no_p, const uint8_t *_no_q)
+ {
+     ptrdiff_t xstride = _xstride / sizeof(pixel);
+@@ -870,6 +856,13 @@ static void FUNC(hevc_loop_filter_luma)(uint8_t *_pix,
+                     nd_p = 2;
+                 if (dq0 + dq3 < ((beta + (beta >> 1)) >> 3))
+                     nd_q = 2;
++#if defined(BENCH_FF_HEVC_FILTERS) && BIT_DEPTH == 8
++                if (ystride == 1 && (((uintptr_t)pix | xstride) & 3) == 0 && bench_hevc_filter_stack_ok()) {
++                    bench_hevc_weak4(pix, xstride, tc, (!no_p) | ((!no_q) << 1) |
++                                     ((nd_p > 1) << 2) | ((nd_q > 1) << 3));
++                    continue;
++                }
++#endif
+                 FUNC(loop_filter_luma_weak)(pix, xstride, ystride, tc, beta, no_p, no_q, nd_p, nd_q);
+             }
+         }
+@@ -877,7 +870,7 @@ static void FUNC(hevc_loop_filter_luma)(uint8_t *_pix,
+ }
+ 
+ static void FUNC(hevc_loop_filter_chroma)(uint8_t *_pix, ptrdiff_t _xstride,
+-                                          ptrdiff_t _ystride, const int *_tc,
++                                          ptrdiff_t _ystride, const int32_t *_tc,
+                                           const uint8_t *_no_p, const uint8_t *_no_q)
+ {
+     int no_p, no_q;

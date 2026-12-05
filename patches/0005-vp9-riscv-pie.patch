@@ -1,0 +1,631 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/esp-idf/vp9_pie/init.c
+@@ -0,0 +1,454 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include <stdint.h>
++#include <string.h>
++#include "libavcodec/vp9dsp.h"
++#include "libavutil/common.h"
++#include "libavutil/thread.h"
++#include "riscv_pie/simd.h"
++#if defined(ESP_PLATFORM) && defined(BENCH_FF_VP9_DIRECT)
++#include "sdkconfig.h"
++#if CONFIG_IDF_TARGET_ESP32S31
++#include "esp_memory_utils.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#else
++#include "soc/soc.h"
++#endif
++#endif
++
++#define MC_ARGS uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss, int h, int mx, int my
++#define FILTER_ARGS const uint8_t *, ptrdiff_t, uint8_t *, ptrdiff_t, const int16_t *, int, int, int
++void ff_pie_hfilter(FILTER_ARGS);
++void ff_pie_vfilter4(FILTER_ARGS);
++void ff_pie_vfilter8(FILTER_ARGS);
++void ff_pie_vfilter16(FILTER_ARGS);
++#ifdef BENCH_FF_VP9_PIE_LPF
++int ff_pie_vp9_lf8(const uint8_t *src, uint8_t *dst, int e, int i, int h, int width);
++void ff_pie_vp9_lf_transpose(uint8_t *tile);
++#endif
++void ff_pie_dcadd(uint8_t *, ptrdiff_t, int, int, int);
++void ff_vp9dsp_init_esp32p4(VP9DSPContext *, int);
++
++static AVOnce reference_once = AV_ONCE_INIT;
++static VP9DSPContext reference;
++
++static void init_reference(void)
++{
++    ff_vp9dsp_init_8(&reference);
++}
++
++// Bilinear's (16-m, m)/16 expressed in the eight-tap kernel's Q7 units.
++#define B(m) { 0, 0, 0, 128-8*(m), 8*(m), 0, 0, 0 }
++_Alignas(16) static const int16_t bilinear[16][8] = {
++    B(0), B(1), B(2), B(3), B(4), B(5), B(6), B(7),
++    B(8), B(9), B(10), B(11), B(12), B(13), B(14), B(15)
++};
++#undef B
++
++static void horizontal(const uint8_t *src, ptrdiff_t ss, uint8_t *dst, ptrdiff_t ds,
++                       const int16_t *taps, int bil, int w, int rows, int avg)
++{
++    // Only middle rows with sufficient stride have room on both sides for
++    // the aligned PIE loads. Stage tight boundary rows, including bilinear's
++    // smaller input footprint.
++    _Alignas(16) uint8_t edge[96] = { 0 };
++    int left = bil ? 0 : 3;
++    int span = w + (bil ? 1 : 7);
++    for (int y = 0; y < rows;) {
++        int count = 1;
++        const uint8_t *input = src;
++        if (y > 0 && y < rows - 1 && ss >= w + 48) {
++            count = rows - 1 - y;
++        } else {
++            memcpy(edge + 3 - left, src - left, span);
++            input = edge + 3;
++        }
++        ff_pie_hfilter(input, ss, dst, ds, taps, w, count, avg);
++        y += count;
++        if (y < rows) {
++            src += count * ss;
++            dst += count * ds;
++        }
++    }
++}
++
++static void vertical(const uint8_t *src, ptrdiff_t ss, uint8_t *dst, ptrdiff_t ds,
++                     const int16_t *k, int w, int h, int avg)
++{
++    if (w >= 16) ff_pie_vfilter16(src, ss, dst, ds, k, w, h, avg);
++    else if (w == 8) ff_pie_vfilter8(src, ss, dst, ds, k, w, h, avg);
++    else ff_pie_vfilter4(src, ss, dst, ds, k, w, h, avg);
++}
++
++static av_noinline void vertical_staged(MC_ARGS, int filter, int w, int avg)
++{
++    _Alignas(16) uint8_t tmp[71][64];
++    int bil = filter == FILTER_BILINEAR;
++    const int16_t (*taps)[8] = bil ? bilinear : ff_vp9_subpel_filters[filter];
++    int top = bil ? 0 : 3;
++    int rows = h + (bil ? 1 : 7);
++    uint8_t *out = tmp[3-top];
++    src -= top * ss;
++    if (bil) {
++        // The vertical assembly still fetches all eight rows at zero taps.
++        memset(tmp, 0, 3 * 64);
++        memset(tmp[h + 4], 0, 3 * 64);
++    }
++    if (mx) {
++        horizontal(src, ss, out, 64, taps[mx], bil, w, rows, 0);
++    } else {
++        for (int y = 0; y < rows; y++)
++            memcpy(out + y * 64, src + y * ss, w);
++    }
++    vertical(tmp[3], 64, dst, ds, taps[my], w, h, avg);
++}
++
++static void motion(MC_ARGS, int size, int filter, int avg)
++{
++    int w = 64 >> size;
++    int align = w < 16 ? w : 16;
++    if (!bench_pie_stack_ok() || !bench_pie_wide_ram(dst) || !bench_pie_wide_ram(src) ||
++        (((uintptr_t)dst | (uintptr_t)ds) & (align-1)) || h < 1 || h > 64) {
++        reference.mc[size][filter][avg][!!mx][!!my](dst, ds, src, ss, h, mx, my);
++        return;
++    }
++    int bil = filter == FILTER_BILINEAR;
++    const int16_t (*taps)[8] = bil ? bilinear : ff_vp9_subpel_filters[filter];
++    if (!my) {
++        horizontal(src, ss, dst, ds, taps[mx], bil, w, h, avg);
++    } else if (!mx && !bil && w >= 16 && !(((uintptr_t)src | (uintptr_t)ss) & 15)) {
++        vertical(src, ss, dst, ds, taps[my], w, h, avg);
++    } else {
++        vertical_staged(dst, ds, src, ss, h, mx, my, filter, w, avg);
++    }
++}
++
++#ifdef BENCH_FF_VP9_DIRECT
++void ff_pie_copy(const uint8_t *, ptrdiff_t, uint8_t *, ptrdiff_t, int, int);
++void ff_pie_avg(const uint8_t *, ptrdiff_t, uint8_t *, ptrdiff_t, int, int);
++
++#ifdef BENCH_FF_VP9_DIRECT_SUBPEL
++// Two-dimensional MC still rounds and clips between passes, as FFmpeg does.
++// Keep the large intermediate off the one-dimensional and full-pixel stacks.
++static av_noinline void direct_hv(MC_ARGS, const int16_t taps[16][8], int w, int avg)
++{
++    _Alignas(16) uint8_t tmp[71][64];
++    ff_pie_hfilter(src - 3 * ss, ss, tmp[0], 64, taps[mx], w, h + 7, 0);
++    vertical(tmp[3], 64, dst, ds, taps[my], w, h, avg);
++}
++#endif
++
++#ifdef ESP_PLATFORM
++// The P4 heap can supply RTC RAM or SPM for small buffers. PIE wide accesses
++// require main RAM or PSRAM. Each plane and the tile scratch is one allocation.
++static inline int wide_ram(const void *p)
++{
++#if CONFIG_IDF_TARGET_ESP32S31
++    return esp_ptr_in_dram(p) || esp_ptr_external_ram(p);
++#else
++    const uintptr_t a = (uintptr_t)p;
++    return (a >= SOC_DRAM_LOW && a < SOC_DRAM_HIGH) ||
++           (a >= SOC_EXTRAM_LOW && a < SOC_EXTRAM_HIGH);
++#endif
++}
++#endif
++
++// vp9recon checks the source footprint against its plane or tile scratch.
++int ff_vp9_p4_mc_direct(uint8_t *dst, ptrdiff_t ds, const uint8_t *src, ptrdiff_t ss,
++                        int w, int h, int mx, int my, int filter, int avg)
++{
++#if defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32S31
++#if CONFIG_FREERTOS_SMP
++    if (vTaskCoreAffinityGet(xTaskGetCurrentTaskHandle()) != (1U << 1)) return 0;
++#else
++    if (xTaskGetCoreID(NULL) != 1) return 0;
++#endif
++    if (xPortGetCoreID() != 1 || !bench_pie_stack_ok() || !wide_ram(src) || !wide_ram(dst)) return 0;
++#elif defined(ESP_PLATFORM)
++    if (!bench_pie_stack_ok() || !wide_ram(src) || !wide_ram(dst)) {
++        int size = 6 - av_log2(w);
++        reference.mc[size][filter][avg][!!mx][!!my](dst, ds, src, ss, h, mx, my);
++        return 1;
++    }
++#endif
++    if (((uintptr_t)dst | (uintptr_t)ds) & (FFMIN(w, 16) - 1))
++        return 0;
++    if (mx || my) {
++#ifdef BENCH_FF_VP9_DIRECT_SUBPEL
++        const int bil = filter == FILTER_BILINEAR;
++        if (bil && (w == 4 || (w == 8 && !mx && !avg)))
++            return 0;
++        const int16_t (*taps)[8] = bil ? bilinear : ff_vp9_subpel_filters[filter];
++        if (!my)
++            ff_pie_hfilter(src, ss, dst, ds, taps[mx], w, h, avg);
++        else if (!mx)
++            vertical(src, ss, dst, ds, taps[my], w, h, avg);
++        else
++            direct_hv(dst, ds, src, ss, h, mx, my, taps, w, avg);
++        return 1;
++#else
++        return 0;
++#endif
++    }
++    if (w < 8)
++        return 0;
++    if (avg)
++        ff_pie_avg(src, ss, dst, ds, w, h);
++    else
++        ff_pie_copy(src, ss, dst, ds, w, h);
++    return 1;
++}
++#endif
++
++#define MC_SLOT(S, F, A, X, Y) \
++static void mc_##S##_##F##_##A##_##X##Y(MC_ARGS) \
++{ motion(dst, ds, src, ss, h, X ? mx : 0, Y ? my : 0, S, F, A); }
++#define MC_FILTER(M, S, F, A) M(S,F,A,1,0) M(S,F,A,0,1) M(S,F,A,1,1)
++#define MC_OP(M, S, A) MC_FILTER(M,S,0,A) MC_FILTER(M,S,1,A) \
++                       MC_FILTER(M,S,2,A) MC_FILTER(M,S,3,A)
++#define MC_SIZE(M, S) MC_OP(M,S,0) MC_OP(M,S,1)
++#define MC_TABLE(M) MC_SIZE(M,0) MC_SIZE(M,1) MC_SIZE(M,2) MC_SIZE(M,3) MC_SIZE(M,4)
++MC_TABLE(MC_SLOT)
++
++#ifdef BENCH_FF_VP9_PIE_LPF
++/* Each plane and each task stack occupy a single memory allocation. The
++ * endpoint checks cover the entire segment, including its second half. */
++static int lf_supported(uint8_t *dst, ptrdiff_t s, int e, int i, int h,
++                        int dir, int lanes, int radius, unsigned limit)
++{
++    if ((unsigned)(e | i | h) > limit || s < 16 || s > PTRDIFF_MAX / 32 ||
++        (((uintptr_t)dst | (uintptr_t)s) & 3) || !bench_pie_stack_ok())
++        return 0;
++    ptrdiff_t across = dir ? s : 1;
++    ptrdiff_t along = dir ? 1 : s;
++    return bench_pie_wide_ram(dst - radius * across) &&
++           bench_pie_wide_ram(dst + (radius - 1) * across + (lanes - 1) * along);
++}
++
++/* Comparing the saved input also avoids writing a rejected lane when a
++ * different lane in the same word took a stronger branch. */
++static inline void lf_write4(uint8_t *dst, const uint8_t *before, const uint8_t *after)
++{
++    uint32_t a, b;
++    memcpy(&a, before, 4);
++    memcpy(&b, after, 4);
++    uint32_t changed = a ^ b;
++    if (!changed)
++        return;
++    if (!((changed - 0x01010101u) & ~changed & 0x80808080u)) {
++        memcpy(dst, &b, 4);
++    } else {
++        volatile uint8_t *out = dst;
++        if (changed & 0x000000ffu) out[0] = after[0];
++        if (changed & 0x0000ff00u) out[1] = after[1];
++        if (changed & 0x00ff0000u) out[2] = after[2];
++        if (changed & 0xff000000u) out[3] = after[3];
++    }
++}
++
++static av_noinline void lf_segment(uint8_t *dst, ptrdiff_t stride, int e, int i,
++                                   int h, int width, int dir)
++{
++    _Alignas(16) uint8_t input[128], output[128];
++    int radius = width == 16 ? 8 : 4;
++    int blocks = radius / 4;
++    uint8_t *start = dst - radius * (dir ? stride : 1);
++
++    for (int block = 0; block < blocks; ++block) {
++        uint8_t *tile = input + block * 64;
++        const uint8_t *row = start + block * 8 * (dir ? stride : 1);
++        for (int y = 0; y < 8; ++y)
++            memcpy(tile + y * 8, row + y * stride, 8);
++        if (!dir)
++            ff_pie_vp9_lf_transpose(tile);
++    }
++    memcpy(output, input, blocks * 64);
++    int extent = ff_pie_vp9_lf8(input + radius * 8, output + radius * 8, e, i, h, width);
++    if (!extent)
++        return;
++
++    if (dir) {
++        int reach = extent < 0 ? -extent : extent;
++        for (int y = radius - reach; y < radius + reach; ++y) {
++            if (extent > 0) {
++                memcpy(start + y * stride, output + y * 8, 8);
++            } else {
++                lf_write4(start + y * stride, input + y * 8, output + y * 8);
++                lf_write4(start + y * stride + 4, input + y * 8 + 4, output + y * 8 + 4);
++            }
++        }
++        return;
++    }
++
++    for (int block = 0; block < blocks; ++block)
++        ff_pie_vp9_lf_transpose(output + block * 64);
++    if (extent > 0) {
++        /* The branch mask covers every lane. Each half of the span fits
++         * within one transposed tile, also for the 14-byte wide result. */
++        const uint8_t *left = output + (radius == 8 ? 8 : 4) - extent;
++        const uint8_t *right = output + (radius == 8 ? 64 : 4);
++        for (int y = 0; y < 8; ++y) {
++            uint8_t *center = dst + y * stride;
++            switch (extent) {
++#define LF_STORE(R) case R: memcpy(center - R, left + y * 8, R); \
++                            memcpy(center, right + y * 8, R); break;
++            LF_STORE(1)
++            LF_STORE(2)
++            LF_STORE(3)
++            LF_STORE(7)
++#undef LF_STORE
++            }
++        }
++        return;
++    }
++    for (int block = 0; block < blocks; ++block) {
++        uint8_t *before = input + block * 64, *after = output + block * 64;
++        uint8_t *row = start + block * 8;
++        ff_pie_vp9_lf_transpose(before);
++        for (int y = 0; y < 8; ++y) {
++            lf_write4(row + y * stride, before + y * 8, after + y * 8);
++            lf_write4(row + y * stride + 4, before + y * 8 + 4, after + y * 8 + 4);
++        }
++    }
++}
++
++typedef void (*VP9EdgeFilter)(uint8_t *, ptrdiff_t, int, int, int);
++#define LF_ARGS uint8_t *dst, ptrdiff_t s, int e, int i, int h
++static void lf_dispatch(LF_ARGS, int dir, int first, int second, int packed,
++                        VP9EdgeFilter fallback)
++{
++    int radius = first == 16 ? 8 : 4;
++    if (!lf_supported(dst, s, e, i, h, dir, second ? 16 : 8, radius,
++                      packed ? 65535u : 255u)) {
++        fallback(dst, s, e, i, h);
++        return;
++    }
++    lf_segment(dst, s, e & 255, i & 255, h & 255, first, dir);
++    if (second) {
++        int shift = packed ? 8 : 0;
++        lf_segment(dst + 8 * (dir ? 1 : s), s, e >> shift, i >> shift, h >> shift,
++                   second, dir);
++    }
++}
++
++#define LF8(W,D) static void lf8_##W##D(LF_ARGS) { \
++    lf_dispatch(dst,s,e,i,h,D,4 << W,0,0,reference.loop_filter_8[W][D]); }
++#define LF16(D) static void lf16_##D(LF_ARGS) { \
++    lf_dispatch(dst,s,e,i,h,D,16,16,0,reference.loop_filter_16[D]); }
++#define LFM(A,B,D) static void lfm_##A##B##D(LF_ARGS) { \
++    lf_dispatch(dst,s,e,i,h,D,4 << A,4 << B,1,reference.loop_filter_mix2[A][B][D]); }
++#define LF_SINGLES(M) M(0,0) M(0,1) M(1,0) M(1,1) M(2,0) M(2,1)
++#define LF_DOUBLES(M) M(0) M(1)
++#define LF_MIXED(M) M(0,0,0) M(0,0,1) M(0,1,0) M(0,1,1) \
++                    M(1,0,0) M(1,0,1) M(1,1,0) M(1,1,1)
++/* Bits 2*w+d select loop_filter_8[w][d], 6+d select loop_filter_16[d],
++ * and 8+4*a+2*b+d select loop_filter_mix2[a][b][d]. Direction 0 is
++ * a column edge and 1 a row edge. Define 0xffff to measure all entries. */
++#ifndef BENCH_FF_VP9_LPF_MASK
++#define BENCH_FF_VP9_LPF_MASK 0xa8f0u
++#endif
++LF_SINGLES(LF8)
++LF_DOUBLES(LF16)
++LF_MIXED(LFM)
++#endif
++
++#ifdef BENCH_FF_VP9_PIE_DC
++#define DC_ARGS uint8_t *dst, ptrdiff_t stride, int16_t *block, int eob
++static void dc_add(DC_ARGS, int tx)
++{
++    int size = 4 << tx;
++    int align = size < 16 ? size : 16;
++    if (!bench_pie_wide_ram(dst) || eob != 1 || (((uintptr_t)dst | (uintptr_t)stride) & (align-1))) {
++        reference.itxfm_add[tx][DCT_DCT](dst, stride, block, eob);
++        return;
++    }
++    int t = (block[0] * 11585 + 8192) >> 14;
++    t = (t * 11585 + 8192) >> 14;
++    int shift = size == 8 ? 5 : 6;
++    t = (t + (1 << (shift-1))) >> shift;
++    block[0] = 0;
++    int mag = t < 0 ? -t : t;
++    ff_pie_dcadd(dst, stride, mag < 255 ? mag : 255, size, t < 0);
++}
++#define DC(T) static void dc_##T(DC_ARGS) { dc_add(dst, stride, block, eob, T); }
++DC(TX_8X8)
++DC(TX_16X16)
++DC(TX_32X32)
++#endif
++
++#ifdef BENCH_FF_VP9_PIE_ITX
++#include "../../../vp9_itx/itx.h"
++#ifndef VP9_PIE_VECTOR
++void ff_vp9_native_itx_add(uint8_t *, ptrdiff_t, int16_t *, int, int);
++#endif
++static void full_add(uint8_t *dst, ptrdiff_t stride, int16_t *block, int eob, int tx, int type)
++{
++    if (eob == 1 && type == DCT_DCT) {
++#ifdef BENCH_FF_VP9_PIE_DC
++        if (tx != TX_4X4) {
++            dc_add(dst, stride, block, eob, tx);
++            return;
++        }
++#endif
++        reference.itxfm_add[tx][type](dst, stride, block, eob);
++        return;
++    }
++    int n = 4 << tx;
++#ifdef VP9_PIE_VECTOR
++    if (vp9_pie_itx_add(block, dst, stride, n,
++                        type == DCT_ADST || type == ADST_ADST,
++                        type == ADST_DCT || type == ADST_ADST, 1))
++        memset(block, 0, n*n*sizeof(*block));
++    else
++        reference.itxfm_add[tx][type](dst, stride, block, eob);
++#else
++    if ((uintptr_t)block & 15) {
++        reference.itxfm_add[tx][type](dst, stride, block, eob);
++        return;
++    }
++    ff_vp9_native_itx_add(dst, stride, block, tx, type);
++    memset(block, 0, n*n*sizeof(*block));
++#endif
++}
++#define TX_SLOT(T,K) static void full_##T##K(uint8_t *d, ptrdiff_t s, int16_t *b, int e) \
++    { full_add(d, s, b, e, T, K); }
++#define TX_TYPES(M,T) M(T,DCT_DCT) M(T,DCT_ADST) M(T,ADST_DCT) M(T,ADST_ADST)
++#define TX_ALL(M) TX_TYPES(M,TX_4X4) TX_TYPES(M,TX_8X8) TX_TYPES(M,TX_16X16) M(TX_32X32,DCT_DCT)
++TX_ALL(TX_SLOT)
++#endif
++
++void ff_vp9dsp_init_esp32p4(VP9DSPContext *dsp, int bpp)
++{
++    if (bpp != 8) return;
++    ff_thread_once(&reference_once, init_reference);
++    // The measured full-pel family, 4-wide bilinear and the 8-wide vertical
++    // bilinear put are faster in C on the P4. Leave their initializers intact.
++#define SET_MC(S,F,A,X,Y) \
++    if (!((F) == FILTER_BILINEAR && ((S) == 4 || ((S) == 3 && !(A) && !(X) && (Y))))) \
++        dsp->mc[S][F][A][X][Y] = mc_##S##_##F##_##A##_##X##Y;
++    MC_TABLE(SET_MC)
++#ifdef BENCH_FF_VP9_PIE_LPF
++#define SET_LF8(W,D) if (BENCH_FF_VP9_LPF_MASK & (1u << (2*(W)+(D)))) \
++        dsp->loop_filter_8[W][D] = lf8_##W##D;
++#define SET_LF16(D) if (BENCH_FF_VP9_LPF_MASK & (1u << (6+(D)))) \
++        dsp->loop_filter_16[D] = lf16_##D;
++#define SET_LFM(A,B,D) if (BENCH_FF_VP9_LPF_MASK & (1u << (8+4*(A)+2*(B)+(D)))) \
++        dsp->loop_filter_mix2[A][B][D] = lfm_##A##B##D;
++    LF_SINGLES(SET_LF8)
++    LF_DOUBLES(SET_LF16)
++    LF_MIXED(SET_LFM)
++#endif
++#ifdef BENCH_FF_VP9_PIE_DC
++    dsp->itxfm_add[TX_8X8][DCT_DCT] = dc_TX_8X8;
++    dsp->itxfm_add[TX_16X16][DCT_DCT] = dc_TX_16X16;
++    for (int t = 0; t < N_TXFM_TYPES; t++)
++        dsp->itxfm_add[TX_32X32][t] = dc_TX_32X32;
++#endif
++#ifdef BENCH_FF_VP9_PIE_ITX
++#define SET_TX(T,K) dsp->itxfm_add[T][K] = full_##T##K;
++    TX_ALL(SET_TX)
++    for (int k = 1; k < N_TXFM_TYPES; k++)
++        dsp->itxfm_add[TX_32X32][k] = full_TX_32X32DCT_DCT;
++#endif
++}
+--- a/libavcodec/vp9dsp.c
++++ b/libavcodec/vp9dsp.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * VP9 compatible video decoder
+  *
+@@ -29,6 +30,10 @@
+ 
+ #include "vp9dsp.h"
+ 
++#ifdef BENCH_FF_VP9_PIE
++void ff_vp9dsp_init_esp32p4(VP9DSPContext *dsp, int bpp);
++#endif
++
+ const DECLARE_ALIGNED(16, int16_t, ff_vp9_subpel_filters)[3][16][8] = {
+     [FILTER_8TAP_REGULAR] = {
+         {  0,  0,   0, 128,   0,   0,  0,  0 },
+@@ -109,4 +114,7 @@ av_cold void ff_vp9dsp_init(VP9DSPContext *dsp, int bpp, int bitexact)
+ #elif ARCH_LOONGARCH
+     ff_vp9dsp_init_loongarch(dsp, bpp);
+ #endif
++#ifdef BENCH_FF_VP9_PIE
++    ff_vp9dsp_init_esp32p4(dsp, bpp);
++#endif
+ }
+--- a/libavcodec/vp9recon.c
++++ b/libavcodec/vp9recon.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * VP9 compatible video decoder
+  *
+@@ -296,12 +297,42 @@ void ff_vp9_intra_recon_16bpp(VP9TileData *td, ptrdiff_t y_off, ptrdiff_t uv_off
+     intra_recon(td, y_off, uv_off, 2);
+ }
+ 
++/* Only the decoder knows the readable area surrounding a reference block.
++ * Keep the public DSP table usable for callers with tightly packed planes. */
++#ifdef BENCH_FF_VP9_DIRECT
++int ff_vp9_p4_mc_direct(uint8_t *dst, ptrdiff_t ds, const uint8_t *src,
++                        ptrdiff_t ss, int w, int h, int mx, int my,
++                        int filter, int avg);
++#endif
++
++static av_always_inline int mc_has_padding(ptrdiff_t x, ptrdiff_t y, int w, int h,
++                                           int bw, int bh, int my)
++{
++    // Aligned loads can reach 18 bytes left and 41 right of a narrow block.
++    // Confine each such load to a ready scanline, including vertical taps.
++    return x >= 18 && x + bw + 41 <= w && y >= 3 * !!my && y + bh + 4 * !!my <= h;
++}
++
++static av_always_inline void mc_unscaled_block(const VP9TileData *td, vp9_mc_func fn,
++                                               uint8_t *dst, ptrdiff_t ds,
++                                               const uint8_t *src, ptrdiff_t ss,
++                                               int bw, int bh, int mx, int my,
++                                               int avg, int bytesperpixel, int padded)
++{
++#ifdef BENCH_FF_VP9_DIRECT
++    if (bytesperpixel == 1 && avg >= 0 && padded &&
++        ff_vp9_p4_mc_direct(dst, ds, src, ss, bw, bh, mx, my, td->b->filter, avg))
++        return;
++#endif
++    fn(dst, ds, src, ss, bh, mx, my);
++}
++
+ static av_always_inline void mc_luma_unscaled(VP9TileData *td, const vp9_mc_func (*mc)[2],
+                                               uint8_t *dst, ptrdiff_t dst_stride,
+                                               const uint8_t *ref, ptrdiff_t ref_stride,
+                                               const ProgressFrame *ref_frame,
+                                               ptrdiff_t y, ptrdiff_t x, const VP9mv *mv,
+-                                              int bw, int bh, int w, int h, int bytesperpixel)
++                                              int bw, int bh, int w, int h, int bytesperpixel, int avg)
+ {
+     const VP9Context *s = td->s;
+     int mx = mv->x, my = mv->y, th;
+@@ -311,6 +342,7 @@ static av_always_inline void mc_luma_unscaled(VP9TileData *td, const vp9_mc_func
+     ref += y * ref_stride + x * bytesperpixel;
+     mx &= 7;
+     my &= 7;
++    int padded = mc_has_padding(x, y, w, h, bw, bh, my);
+     // FIXME bilinear filter only needs 0/1 pixels, not 3/4
+     // we use +7 because the last 7 pixels of each sbrow can be changed in
+     // the longest loopfilter of the next sbrow
+@@ -332,8 +364,10 @@ static av_always_inline void mc_luma_unscaled(VP9TileData *td, const vp9_mc_func
+                                  x - !!mx * 3, y - !!my * 3, w, h);
+         ref = td->edge_emu_buffer + !!my * 3 * 160 + !!mx * 3 * bytesperpixel;
+         ref_stride = 160;
++        padded = 1; // aligned tile scratch, 160 bytes per emulated row
+     }
+-    mc[!!mx][!!my](dst, dst_stride, ref, ref_stride, bh, mx << 1, my << 1);
++    mc_unscaled_block(td, mc[!!mx][!!my], dst, dst_stride, ref, ref_stride,
++                      bw, bh, mx << 1, my << 1, avg, bytesperpixel, padded);
+ }
+ 
+ static av_always_inline void mc_chroma_unscaled(VP9TileData *td, const vp9_mc_func (*mc)[2],
+@@ -343,7 +377,7 @@ static av_always_inline void mc_chroma_unscaled(VP9TileData *td, const vp9_mc_fu
+                                                 const uint8_t *ref_v, ptrdiff_t src_stride_v,
+                                                 const ProgressFrame *ref_frame,
+                                                 ptrdiff_t y, ptrdiff_t x, const VP9mv *mv,
+-                                                int bw, int bh, int w, int h, int bytesperpixel)
++                                                int bw, int bh, int w, int h, int bytesperpixel, int avg)
+ {
+     const VP9Context *s = td->s;
+     int mx = mv->x * (1 << !s->ss_h), my = mv->y * (1 << !s->ss_v), th;
+@@ -354,6 +388,7 @@ static av_always_inline void mc_chroma_unscaled(VP9TileData *td, const vp9_mc_fu
+     ref_v += y * src_stride_v + x * bytesperpixel;
+     mx &= 15;
+     my &= 15;
++    int padded = mc_has_padding(x, y, w, h, bw, bh, my);
+     // FIXME bilinear filter only needs 0/1 pixels, not 3/4
+     // we use +7 because the last 7 pixels of each sbrow can be changed in
+     // the longest loopfilter of the next sbrow
+@@ -374,7 +409,8 @@ static av_always_inline void mc_chroma_unscaled(VP9TileData *td, const vp9_mc_fu
+                                  bw + !!mx * 7, bh + !!my * 7,
+                                  x - !!mx * 3, y - !!my * 3, w, h);
+         ref_u = td->edge_emu_buffer + !!my * 3 * 160 + !!mx * 3 * bytesperpixel;
+-        mc[!!mx][!!my](dst_u, dst_stride, ref_u, 160, bh, mx, my);
++        mc_unscaled_block(td, mc[!!mx][!!my], dst_u, dst_stride, ref_u, 160,
++                          bw, bh, mx, my, avg, bytesperpixel, 1);
+ 
+         s->vdsp.emulated_edge_mc(td->edge_emu_buffer,
+                                  ref_v - !!my * 3 * src_stride_v - !!mx * 3 * bytesperpixel,
+@@ -382,21 +418,24 @@ static av_always_inline void mc_chroma_unscaled(VP9TileData *td, const vp9_mc_fu
+                                  bw + !!mx * 7, bh + !!my * 7,
+                                  x - !!mx * 3, y - !!my * 3, w, h);
+         ref_v = td->edge_emu_buffer + !!my * 3 * 160 + !!mx * 3 * bytesperpixel;
+-        mc[!!mx][!!my](dst_v, dst_stride, ref_v, 160, bh, mx, my);
++        mc_unscaled_block(td, mc[!!mx][!!my], dst_v, dst_stride, ref_v, 160,
++                          bw, bh, mx, my, avg, bytesperpixel, 1);
+     } else {
+-        mc[!!mx][!!my](dst_u, dst_stride, ref_u, src_stride_u, bh, mx, my);
+-        mc[!!mx][!!my](dst_v, dst_stride, ref_v, src_stride_v, bh, mx, my);
++        mc_unscaled_block(td, mc[!!mx][!!my], dst_u, dst_stride, ref_u, src_stride_u,
++                          bw, bh, mx, my, avg, bytesperpixel, padded);
++        mc_unscaled_block(td, mc[!!mx][!!my], dst_v, dst_stride, ref_v, src_stride_v,
++                          bw, bh, mx, my, avg, bytesperpixel, padded);
+     }
+ }
+ 
+ #define mc_luma_dir(td, mc, dst, dst_ls, src, src_ls, tref, row, col, mv, \
+                     px, py, pw, ph, bw, bh, w, h, i) \
+     mc_luma_unscaled(td, s->dsp.mc, dst, dst_ls, src, src_ls, tref, row, col, \
+-                     mv, bw, bh, w, h, bytesperpixel)
++                     mv, bw, bh, w, h, bytesperpixel, i)
+ #define mc_chroma_dir(td, mc, dstu, dstv, dst_ls, srcu, srcu_ls, srcv, srcv_ls, tref, \
+                       row, col, mv, px, py, pw, ph, bw, bh, w, h, i) \
+     mc_chroma_unscaled(td, s->dsp.mc, dstu, dstv, dst_ls, srcu, srcu_ls, srcv, srcv_ls, tref, \
+-                       row, col, mv, bw, bh, w, h, bytesperpixel)
++                       row, col, mv, bw, bh, w, h, bytesperpixel, i)
+ #define SCALED 0
+ #define FN(x) x##_8bpp
+ #define BYTES_PER_PIXEL 1
+@@ -426,7 +465,7 @@ static av_always_inline void mc_luma_scaled(VP9TileData *td, vp9_scaled_mc_func
+     if (s->s.frames[CUR_FRAME].tf.f->width == ref_frame->f->width &&
+         s->s.frames[CUR_FRAME].tf.f->height == ref_frame->f->height) {
+         mc_luma_unscaled(td, mc, dst, dst_stride, ref, ref_stride, ref_frame,
+-                         y, x, in_mv, bw, bh, w, h, bytesperpixel);
++                         y, x, in_mv, bw, bh, w, h, bytesperpixel, -1);
+     } else {
+ #define scale_mv(n, dim) (((int64_t)(n) * scale[dim]) >> 14)
+     int mx, my;
+@@ -487,7 +526,7 @@ static av_always_inline void mc_chroma_scaled(VP9TileData *td, vp9_scaled_mc_fun
+         s->s.frames[CUR_FRAME].tf.f->height == ref_frame->f->height) {
+         mc_chroma_unscaled(td, mc, dst_u, dst_v, dst_stride, ref_u, src_stride_u,
+                            ref_v, src_stride_v, ref_frame,
+-                           y, x, in_mv, bw, bh, w, h, bytesperpixel);
++                           y, x, in_mv, bw, bh, w, h, bytesperpixel, -1);
+     } else {
+     int mx, my;
+     int refbw_m1, refbh_m1;

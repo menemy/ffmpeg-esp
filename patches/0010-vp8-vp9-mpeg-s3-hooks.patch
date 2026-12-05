@@ -1,0 +1,364 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/esp-idf/xtensa_pie/vp9_lf.c
+@@ -0,0 +1,255 @@
++/*
++ * ESP32-S3 VP9 loop-filter dispatch
++ * Copyright (c) 2026 Maksim Nagaev
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include "esp_memory_utils.h"
++#include "libavcodec/vp9dsp.h"
++#include "libavutil/attributes.h"
++
++int s3_vp9_lf_flat_vector(const uint8_t *start, ptrdiff_t stride, int rows, int bytes, int dir);
++int s3_vp9_lf8(const uint8_t *src, uint8_t *out, int e, int i, int h, int width);
++void s3_vp9_lf_transpose(uint8_t *tile);
++void ff_vp9dsp_init_esp32s3(VP9DSPContext *dsp, int bpp);
++
++typedef void (*VP9EdgeFilter)(uint8_t *, ptrdiff_t, int, int, int);
++static _Atomic(VP9EdgeFilter) saved_filters[16];
++
++static bool wide_ram(const void *p)
++{
++    return esp_ptr_in_dram(p) || esp_ptr_external_ram(p);
++}
++
++/* Bits 2*w+d select loop_filter_8[w][d], 6+d select loop_filter_16[d],
++ * and 8+4*a+2*b+d select loop_filter_mix2[a][b][d]. Direction 0 is
++ * a column edge and 1 a row edge. Define 0xffff to measure all entries. */
++#ifndef BENCH_FF_VP9_S3_LPF_MASK
++#define BENCH_FF_VP9_S3_LPF_MASK 0x00a0u
++#endif
++#ifndef BENCH_FF_VP9_S3_LPF_SKIP_MASK
++/* Same bit order. A set bit checks for an unchanged edge before C or PIE. */
++#define BENCH_FF_VP9_S3_LPF_SKIP_MASK 0x00d0u
++#endif
++
++#ifdef BENCH_FF_VP9_S3_LPF_SKIP_TRACE
++void bench_ff_vp9_s3_lpf_skip_trace(unsigned bit, int skipped);
++#endif
++
++/* Each plane and each task stack occupy a single memory allocation. The
++ * endpoint checks cover the entire segment, including its second half. */
++static int lf_supported(uint8_t *dst, ptrdiff_t s, int e, int i, int h,
++                        int dir, int lanes, int radius, unsigned limit)
++{
++    if ((unsigned)(e | i | h) > limit || s < 16 || s > PTRDIFF_MAX / 32 ||
++        (((uintptr_t)dst | (uintptr_t)s) & 3) || !wide_ram(__builtin_frame_address(0)))
++        return 0;
++    ptrdiff_t across = dir ? s : 1;
++    ptrdiff_t along = dir ? 1 : s;
++    return wide_ram(dst - radius * across) &&
++           wide_ram(dst + (radius - 1) * across + (lanes - 1) * along);
++}
++
++#if BENCH_FF_VP9_S3_LPF_SKIP_MASK
++/* A lane may have its own constant value. Frame words are four-byte aligned
++ * by lf_supported. memcpy preserves the pixel array's aliasing rules. */
++static inline uint32_t lf_word(const uint8_t *p)
++{
++    uint32_t v;
++    memcpy(&v, __builtin_assume_aligned(p, 4), sizeof(v));
++    return v;
++}
++
++static av_always_inline bool lf_flat(const uint8_t *dst, ptrdiff_t stride, int dir, int lanes, int radius)
++{
++    const uint8_t *start = dst - radius * (dir ? stride : 1);
++    int rows = dir ? 2 * radius : lanes;
++    int bytes = dir ? lanes : 2 * radius;
++#if defined(__XTENSA__) && !defined(LF_TEST_WORD_CHECK)
++    if (!(((uintptr_t)start | (uintptr_t)stride) & 7)) {
++        return s3_vp9_lf_flat_vector(start, stride, rows, bytes, dir);
++    }
++#endif
++    if (dir) {
++        uint32_t a = lf_word(start), b = lf_word(start + 4);
++        for (int y = 1; y < rows; ++y) {
++            const uint8_t *row = start + y * stride;
++            if (lf_word(row) != a || lf_word(row + 4) != b)
++                return false;
++            if (bytes == 16 && (lf_word(row + 8) != lf_word(start + 8) ||
++                                lf_word(row + 12) != lf_word(start + 12)))
++                return false;
++        }
++    } else {
++        for (int y = 0; y < rows; ++y) {
++            const uint8_t *row = start + y * stride;
++            uint32_t a = lf_word(row);
++            if (a != (a >> 8 | a << 24) || lf_word(row + 4) != a)
++                return false;
++            if (bytes == 16 && (lf_word(row + 8) != a || lf_word(row + 12) != a))
++                return false;
++        }
++    }
++    return true;
++}
++#endif
++
++/* Comparing the saved input also avoids writing a rejected lane when a
++ * different lane in the same word took a stronger branch. */
++static inline void lf_write4(uint8_t *dst, const uint8_t *before, const uint8_t *after)
++{
++    uint32_t a, b;
++    memcpy(&a, before, 4);
++    memcpy(&b, after, 4);
++    uint32_t changed = a ^ b;
++    if (!changed)
++        return;
++    if (!((changed - 0x01010101u) & ~changed & 0x80808080u)) {
++        memcpy(dst, &b, 4);
++    } else {
++        volatile uint8_t *out = dst;
++        if (changed & 0x000000ffu) out[0] = after[0];
++        if (changed & 0x0000ff00u) out[1] = after[1];
++        if (changed & 0x00ff0000u) out[2] = after[2];
++        if (changed & 0xff000000u) out[3] = after[3];
++    }
++}
++
++static av_noinline void lf_segment(uint8_t *dst, ptrdiff_t stride, int e, int i,
++                                   int h, int width, int dir)
++{
++    _Alignas(16) uint8_t input[128], output[128];
++    int radius = width == 16 ? 8 : 4;
++    int blocks = radius / 4;
++    uint8_t *start = dst - radius * (dir ? stride : 1);
++
++    for (int block = 0; block < blocks; ++block) {
++        uint8_t *tile = input + block * 64;
++        const uint8_t *row = start + block * 8 * (dir ? stride : 1);
++        for (int y = 0; y < 8; ++y)
++            memcpy(tile + y * 8, row + y * stride, 8);
++        if (!dir)
++            s3_vp9_lf_transpose(tile);
++    }
++    memcpy(output, input, blocks * 64);
++    int extent = s3_vp9_lf8(input + radius * 8, output + radius * 8, e, i, h, width);
++    if (!extent)
++        return;
++
++    if (dir) {
++        int reach = extent < 0 ? -extent : extent;
++        for (int y = radius - reach; y < radius + reach; ++y) {
++            if (extent > 0) {
++                memcpy(start + y * stride, output + y * 8, 8);
++            } else {
++                lf_write4(start + y * stride, input + y * 8, output + y * 8);
++                lf_write4(start + y * stride + 4, input + y * 8 + 4, output + y * 8 + 4);
++            }
++        }
++        return;
++    }
++
++    for (int block = 0; block < blocks; ++block)
++        s3_vp9_lf_transpose(output + block * 64);
++    if (extent > 0) {
++        /* The branch mask covers every lane. Each half of the span fits
++         * within one transposed tile, also for the 14-byte wide result. */
++        const uint8_t *left = output + (radius == 8 ? 8 : 4) - extent;
++        const uint8_t *right = output + (radius == 8 ? 64 : 4);
++        for (int y = 0; y < 8; ++y) {
++            uint8_t *center = dst + y * stride;
++            switch (extent) {
++#define LF_STORE(R) case R: memcpy(center - R, left + y * 8, R); \
++                            memcpy(center, right + y * 8, R); break;
++            LF_STORE(1)
++            LF_STORE(2)
++            LF_STORE(3)
++            LF_STORE(7)
++#undef LF_STORE
++            }
++        }
++        return;
++    }
++    for (int block = 0; block < blocks; ++block) {
++        uint8_t *before = input + block * 64, *after = output + block * 64;
++        uint8_t *row = start + block * 8;
++        s3_vp9_lf_transpose(before);
++        for (int y = 0; y < 8; ++y) {
++            lf_write4(row + y * stride, before + y * 8, after + y * 8);
++            lf_write4(row + y * stride + 4, before + y * 8 + 4, after + y * 8 + 4);
++        }
++    }
++}
++
++#define LF_ARGS uint8_t *dst, ptrdiff_t s, int e, int i, int h
++static av_always_inline void lf_dispatch(LF_ARGS, int dir, int first, int second, int packed,
++                        int bit)
++{
++    int radius = first == 16 ? 8 : 4;
++    int lanes = second ? 16 : 8;
++    bool supported = lf_supported(dst, s, e, i, h, dir, lanes, radius, packed ? 65535u : 255u);
++#if BENCH_FF_VP9_S3_LPF_SKIP_MASK
++    if (BENCH_FF_VP9_S3_LPF_SKIP_MASK & (1u << bit)) {
++        bool flat = supported && lf_flat(dst, s, dir, lanes, radius);
++#ifdef BENCH_FF_VP9_S3_LPF_SKIP_TRACE
++        bench_ff_vp9_s3_lpf_skip_trace(bit, flat);
++#endif
++        if (flat) return;
++    }
++#endif
++    if (!supported
++#if BENCH_FF_VP9_S3_LPF_SKIP_MASK
++        || !(BENCH_FF_VP9_S3_LPF_MASK & (1u << bit))
++#endif
++    ) {
++        VP9EdgeFilter fallback = atomic_load_explicit(&saved_filters[bit], memory_order_acquire);
++        fallback(dst, s, e, i, h);
++        return;
++    }
++    lf_segment(dst, s, e & 255, i & 255, h & 255, first, dir);
++    if (second) {
++        int shift = packed ? 8 : 0;
++        lf_segment(dst + 8 * (dir ? 1 : s), s, e >> shift, i >> shift, h >> shift,
++                   second, dir);
++    }
++}
++
++#define LF8(W,D) static void lf8_##W##D(LF_ARGS) { \
++    lf_dispatch(dst,s,e,i,h,D,4 << W,0,0,2*(W)+(D)); }
++#define LF16(D) static void lf16_##D(LF_ARGS) { \
++    lf_dispatch(dst,s,e,i,h,D,16,16,0,6+(D)); }
++#define LFM(A,B,D) static void lfm_##A##B##D(LF_ARGS) { \
++    lf_dispatch(dst,s,e,i,h,D,4 << A,4 << B,1,8+4*(A)+2*(B)+(D)); }
++#define LF_SINGLES(M) M(0,0) M(0,1) M(1,0) M(1,1) M(2,0) M(2,1)
++#define LF_DOUBLES(M) M(0) M(1)
++#define LF_MIXED(M) M(0,0,0) M(0,0,1) M(0,1,0) M(0,1,1) \
++                    M(1,0,0) M(1,0,1) M(1,1,0) M(1,1,1)
++LF_SINGLES(LF8)
++LF_DOUBLES(LF16)
++LF_MIXED(LFM)
++
++static void install_filter(int bit, VP9EdgeFilter *slot, VP9EdgeFilter replacement)
++{
++    if ((BENCH_FF_VP9_S3_LPF_MASK | BENCH_FF_VP9_S3_LPF_SKIP_MASK) & (1u << bit)) {
++        /* Multiple decoders may initialize independently. Publish the first
++         * C pointer before making this context's replacement callable. */
++        VP9EdgeFilter empty = NULL;
++        atomic_compare_exchange_strong_explicit(&saved_filters[bit], &empty, *slot,
++                                                memory_order_release, memory_order_relaxed);
++        *slot = replacement;
++    }
++}
++
++void ff_vp9dsp_init_esp32s3(VP9DSPContext *dsp, int bpp)
++{
++    if (bpp != 8) return;
++#define SET_LF8(W,D) install_filter(2*(W)+(D), &dsp->loop_filter_8[W][D], lf8_##W##D);
++#define SET_LF16(D) install_filter(6+(D), &dsp->loop_filter_16[D], lf16_##D);
++#define SET_LFM(A,B,D) install_filter(8+4*(A)+2*(B)+(D), &dsp->loop_filter_mix2[A][B][D], lfm_##A##B##D);
++    LF_SINGLES(SET_LF8)
++    LF_DOUBLES(SET_LF16)
++    LF_MIXED(SET_LFM)
++}
+--- a/libavcodec/simple_idct_template.c
++++ b/libavcodec/simple_idct_template.c
+@@ -337,6 +337,10 @@ static inline void FUNC6(idctSparseColAdd)(pixel *dest, ptrdiff_t line_size,
+     dest[0] = av_clip_pixel(dest[0] + ((int)(a0 - b0) >> COL_SHIFT));
+ }
+ 
++#if defined(S3_CODEC_BENCH) && BIT_DEPTH == 8 && IN_IDCT_DEPTH == 16
++int s3_try_idct(uint8_t *dst, ptrdiff_t stride, int16_t *block, int add);
++#endif
++
+ void FUNC6(ff_simple_idct_put)(uint8_t *dest_, ptrdiff_t line_size, int16_t *block_)
+ {
+     idctin *block = (idctin *)block_;
+@@ -347,6 +351,10 @@ void FUNC6(ff_simple_idct_put)(uint8_t *dest_, ptrdiff_t line_size, int16_t *blo
+     if (bench_ff_mpeg2_idct(dest_, line_size, block, 0))
+         return;
+ #endif
++#if defined(S3_CODEC_BENCH) && BIT_DEPTH == 8 && IN_IDCT_DEPTH == 16
++    if (s3_use_simd && s3_try_idct(dest_, line_size, block, 0))
++        return;
++#endif
+ 
+     line_size /= sizeof(pixel);
+ 
+@@ -367,6 +375,10 @@ void FUNC6(ff_simple_idct_add)(uint8_t *dest_, ptrdiff_t line_size, int16_t *blo
+     if (bench_ff_mpeg2_idct(dest_, line_size, block, 1))
+         return;
+ #endif
++#if defined(S3_CODEC_BENCH) && BIT_DEPTH == 8 && IN_IDCT_DEPTH == 16
++    if (s3_use_simd && s3_try_idct(dest_, line_size, block, 1))
++        return;
++#endif
+ 
+     line_size /= sizeof(pixel);
+ 
+--- a/libavcodec/vp8dsp.c
++++ b/libavcodec/vp8dsp.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * Copyright (C) 2010 David Conrad
+  * Copyright (C) 2010 Ronald S. Bultje
+@@ -234,6 +235,9 @@ static void vp8_idct_dc_add_c(uint8_t *dst, int16_t block[16], ptrdiff_t stride)
+ {
+     int i, dc = (block[0] + 4) >> 3;
+     block[0] = 0;
++#ifdef S3_CODEC_BENCH
++    if (s3_reconstruct(dst, stride, dc, 4)) return;
++#endif
+ 
+     for (i = 0; i < 4; i++) {
+         dst[0] = av_clip_uint8(dst[0] + dc);
+--- a/libavcodec/vp9dsp.c
++++ b/libavcodec/vp9dsp.c
+@@ -33,6 +33,9 @@
+ #ifdef BENCH_FF_VP9_PIE
+ void ff_vp9dsp_init_esp32p4(VP9DSPContext *dsp, int bpp);
+ #endif
++#ifdef S3_CODEC_BENCH
++void ff_vp9dsp_init_esp32s3(VP9DSPContext *dsp, int bpp);
++#endif
+ 
+ const DECLARE_ALIGNED(16, int16_t, ff_vp9_subpel_filters)[3][16][8] = {
+     [FILTER_8TAP_REGULAR] = {
+@@ -117,4 +120,8 @@ av_cold void ff_vp9dsp_init(VP9DSPContext *dsp, int bpp, int bitexact)
+ #ifdef BENCH_FF_VP9_PIE
+     ff_vp9dsp_init_esp32p4(dsp, bpp);
+ #endif
++#ifdef S3_CODEC_BENCH
++    if (s3_use_simd)
++        ff_vp9dsp_init_esp32s3(dsp, bpp);
++#endif
+ }
+--- a/libavcodec/vp9dsp_template.c
++++ b/libavcodec/vp9dsp_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * VP9 compatible video decoder
+  *
+@@ -1152,6 +1153,15 @@ av_cold void FUNC(ff_vp9dsp_intrapred_init)(VP9DSPContext *dsp)
+ #undef init_intra_pred_bd_aware
+ }
+ 
++#undef S3_VP9_DC
++#if BIT_DEPTH == 8 && defined(S3_CODEC_BENCH)
++#define S3_VP9_DC(dst, stride, t, bits, sz) do { \
++    int dc = (bits) ? (int)((unsigned)(t) + ((1U << (bits)) >> 1)) >> (bits) : (t); \
++    if (s3_reconstruct(dst, stride, dc, sz)) return; \
++} while (0);
++#else
++#define S3_VP9_DC(dst, stride, t, bits, sz)
++#endif
+ #define itxfm_wrapper(type_a, type_b, sz, bits, has_dconly) \
+ static void type_a##_##type_b##_##sz##x##sz##_add_c(uint8_t *_dst, \
+                                                     ptrdiff_t stride, \
+@@ -1166,6 +1176,7 @@ static void type_a##_##type_b##_##sz##x##sz##_add_c(uint8_t *_dst, \
+         const int t  = ((((dctint) block[0] * 11585 + (1 << 13)) >> 14) \
+                                             * 11585 + (1 << 13)) >> 14; \
+         block[0] = 0; \
++        S3_VP9_DC(_dst, stride, t, bits, sz) \
+         for (i = 0; i < sz; i++) { \
+             for (j = 0; j < sz; j++) \
+                 dst[j * stride] = av_clip_pixel(dst[j * stride] + \

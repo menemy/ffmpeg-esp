@@ -1,0 +1,751 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/libavcodec/cabac_functions.h
++++ b/libavcodec/cabac_functions.h
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... encoder/decoder
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -113,9 +114,35 @@ static void refill2(CABACContext *c){
+ #endif
+ 
+ #ifndef get_cabac_inline
++static av_always_inline int cabac_renorm_shift(unsigned range)
++{
++#ifdef H264_P4_CABAC_CLZ
++    // Both subranges are positive. Normalize the highest set bit to bit 8.
++    return __builtin_clz(range) - 23;
++#else
++    return ff_h264_norm_shift[range];
++#endif
++}
++
+ static av_always_inline int get_cabac_inline(CABACContext *c, uint8_t * const state){
+     int s = *state;
+     int RangeLPS= ff_h264_lps_range[2*(c->range&0xC0) + s];
++#ifdef H264_P4_CABAC_BRANCH
++    // Keep both arithmetic registers local across the byte-sized state update.
++    int range = c->range - RangeLPS;
++    unsigned low = c->low;
++    unsigned boundary = (unsigned)range << (CABAC_BITS + 1);
++    if (low > boundary) {
++        low -= boundary;
++        range = RangeLPS;
++        s = ~s;
++    }
++    *state = (ff_h264_mlps_state + 128)[s];
++    int shift = cabac_renorm_shift(range);
++    c->range = range << shift;
++    c->low = low << shift;
++    int bit = s & 1;
++#else
+     int bit, lps_mask;
+ 
+     c->range -= RangeLPS;
+@@ -128,9 +155,10 @@ static av_always_inline int get_cabac_inline(CABACContext *c, uint8_t * const st
+     *state= (ff_h264_mlps_state+128)[s];
+     bit= s&1;
+ 
+-    lps_mask= ff_h264_norm_shift[c->range];
++    lps_mask= cabac_renorm_shift(c->range);
+     c->range<<= lps_mask;
+     c->low  <<= lps_mask;
++#endif
+     if(!(c->low & CABAC_MASK))
+         refill2(c);
+     return bit;
+--- a/libavcodec/h264_cabac.c
++++ b/libavcodec/h264_cabac.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... cabac decoding
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -33,7 +34,17 @@
+ #include "libavutil/avassert.h"
+ #include "config.h"
+ #include "cabac.h"
++// These recipe options apply only to the H.264 context-bin reader.
++#ifdef BENCH_FF_CABAC_BRANCH
++#define H264_P4_CABAC_BRANCH 1
++#endif
++#ifdef BENCH_FF_CABAC_CLZ
++#define H264_P4_CABAC_CLZ 1
++#endif
+ #include "cabac_functions.h"
++#if defined(BENCH_FF_CABAC_MPS_STATE) || defined(BENCH_FF_CABAC_MPS_EXIT)
++#include "h264_cabac_p4.h"
++#endif
+ #include "h264dec.h"
+ #include "h264data.h"
+ #include "h264_mvpred.h"
+@@ -1587,6 +1598,26 @@ static av_always_inline int get_cabac_cbf_ctx(H264SliceContext *sl,
+     return base_ctx[cat] + ctx;
+ }
+ 
++#if defined(BENCH_FF_CABAC_LINEAR_SCAN) && !defined(decode_significance)
++// Keep the arithmetic decoder in registers across consecutive context bins.
++// A final coefficient is implied when no preceding last flag was set.
++static av_noinline av_flatten int p4_linear_significance(CABACContext *restrict c,
++                                                         uint8_t *sig, uint8_t *end,
++                                                         int *index, int max_coeff)
++{
++    int count = 0;
++    for (int pos = 0; pos < max_coeff - 1; pos++) {
++        if (get_cabac(c, &sig[pos])) {
++            index[count++] = pos;
++            if (get_cabac(c, &end[pos]))
++                return count;
++        }
++    }
++    index[count++] = max_coeff - 1;
++    return count;
++}
++#endif
++
+ static av_always_inline void
+ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
+                                int16_t *block,
+@@ -1642,7 +1673,7 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
+     uint8_t *last_coeff_ctx_base;
+     uint8_t *abs_level_m1_ctx_base;
+ 
+-#if !ARCH_X86
++#if !ARCH_X86 || defined(BENCH_FF_RESIDUAL_CACHE)
+ #define CABAC_ON_STACK
+ #endif
+ #ifdef CABAC_ON_STACK
+@@ -1698,7 +1729,12 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
+         if (is_dc && chroma422) { // dc 422
+             DECODE_SIGNIFICANCE(7, sig_coeff_offset_dc[last], sig_coeff_offset_dc[last]);
+         } else {
++#ifdef BENCH_FF_CABAC_LINEAR_SCAN
++            coeff_count = p4_linear_significance(CC, significant_coeff_ctx_base,
++                                                 last_coeff_ctx_base, index, max_coeff);
++#else
+             DECODE_SIGNIFICANCE(max_coeff - 1, last, last);
++#endif
+         }
+ #endif
+     }
+--- /dev/null
++++ b/libavcodec/h264_cabac_p4.h
+@@ -0,0 +1,54 @@
++/*
++ * H.264 CABAC context-bin decoding for the ESP32-P4 recipe.
++ * Modified by the ffmpeg-esp port on 2026-12-05.
++ * Based on FFmpeg's cabac_functions.h, copyright (c) 2003 Michael Niedermayer.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * Copyright (c) 2026 Maksim Nagaev
++ */
++#ifndef AVCODEC_H264_CABAC_P4_H
++#define AVCODEC_H264_CABAC_P4_H
++
++static int p4_get_cabac(CABACContext *c, uint8_t *state)
++{
++    const unsigned s = *state;
++    unsigned range = c->range;
++    unsigned lps = ff_h264_lps_range[2 * (range & 0xc0) + s];
++    unsigned low = c->low;
++    unsigned boundary;
++    int bit = s & 1;
++
++    range -= lps;
++    boundary = range << (CABAC_BITS + 1);
++    if (low <= boundary) {
++#ifdef BENCH_FF_CABAC_MPS_STATE
++        // The last two probability states retain their current MPS state.
++        *state = s + 2 * (s < 124);
++#else
++        *state = ff_h264_mlps_state[128 + s];
++#endif
++#ifdef BENCH_FF_CABAC_MPS_EXIT
++        if (range >= 256 && (low & CABAC_MASK)) {
++            c->range = range;
++            return bit;
++        }
++#endif
++    } else {
++        low -= boundary;
++        range = lps;
++        *state = ff_h264_mlps_state[127 - s];
++        bit ^= 1;
++    }
++#ifdef BENCH_FF_CABAC_CLZ
++    unsigned shift = __builtin_clz(range) - 23;
++#else
++    unsigned shift = ff_h264_norm_shift[range];
++#endif
++    c->range = range << shift;
++    c->low = low << shift;
++    if (!(c->low & CABAC_MASK))
++        refill2(c);
++    return bit;
++}
++#define get_cabac p4_get_cabac
++
++#endif
+--- a/libavcodec/h264_cavlc.c
++++ b/libavcodec/h264_cavlc.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... cavlc bitstream decoding
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -238,9 +239,25 @@ static const uint8_t run_bits[7][16]={
+ static int8_t cavlc_level_tab[7][1<<LEVEL_TAB_BITS][2];
+ 
+ #define CHROMA_DC_COEFF_TOKEN_VLC_BITS 8
++#ifdef BENCH_FF_COMPACT_422_VLC
++// A 7-bit root and two subtables (2 and 6 bits) cover all 13-bit codes.
++#define CHROMA422_DC_COEFF_TOKEN_VLC_BITS 7
++#define CHROMA422_TOKEN_ENTRIES (128 + 4 + 64)
++#define CHROMA422_TOKEN_DEPTH 2
++#else
+ #define CHROMA422_DC_COEFF_TOKEN_VLC_BITS 13
++#define CHROMA422_TOKEN_ENTRIES (1 << CHROMA422_DC_COEFF_TOKEN_VLC_BITS)
++#define CHROMA422_TOKEN_DEPTH 1
++#endif
+ #define COEFF_TOKEN_VLC_BITS           8
+-#define TOTAL_ZEROS_VLC_BITS           9
++#ifdef BENCH_FF_COMPACT_ZEROS
++// Only TotalCoeff == 1 contains 9-bit codes. All 14 other VLCs fit in 6 bits.
++#define TOTAL_ZEROS_BITS(n) ((n) == 1 ? 9 : 6)
++#define TOTAL_ZEROS_ENTRIES ((1 << 9) + 14 * (1 << 6))
++#else
++#define TOTAL_ZEROS_BITS(n) 9
++#define TOTAL_ZEROS_ENTRIES (15 << 9)
++#endif
+ #define CHROMA_DC_TOTAL_ZEROS_VLC_BITS 3
+ #define CHROMA422_DC_TOTAL_ZEROS_VLC_BITS 5
+ #define RUN_VLC_BITS                   3
+@@ -251,7 +268,7 @@ static const VLCElem *coeff_token_vlc[17];
+ 
+ static VLCElem chroma_dc_coeff_token_vlc_table[256];
+ 
+-static VLCElem chroma422_dc_coeff_token_vlc_table[1 << CHROMA422_DC_COEFF_TOKEN_VLC_BITS];
++static VLCElem chroma422_dc_coeff_token_vlc_table[CHROMA422_TOKEN_ENTRIES];
+ 
+ static const VLCElem *total_zeros_vlc[15+1];
+ 
+@@ -263,7 +280,7 @@ static const VLCElem *run_vlc[6+1];
+ 
+ // The other pointers to VLCElem point into this array.
+ static VLCElem run7_vlc_table[96 + (6  << RUN_VLC_BITS)
+-                                 + (15 << TOTAL_ZEROS_VLC_BITS)
++                                 + TOTAL_ZEROS_ENTRIES
+                                  + (3  << CHROMA_DC_TOTAL_ZEROS_VLC_BITS)
+                                  + (7  << CHROMA422_DC_TOTAL_ZEROS_VLC_BITS)
+                                  + (520 + 332 + 280 + 256) /* coeff token */];
+@@ -301,6 +318,13 @@ static av_cold void init_cavlc_level_tab(void){
+                 level_code = (((2 + level_code) >> 1) ^ mask) - mask;
+                 cavlc_level_tab[suffix_length][i][0]= level_code;
+                 cavlc_level_tab[suffix_length][i][1]= prefix + 1 + suffix_length;
++#ifdef BENCH_FF_CAVLC_LEVELS
++                if (suffix_length) {
++                    unsigned limit = 3U << (suffix_length - 1);
++                    int next = suffix_length + (suffix_length < 6 && level_code + limit > 2 * limit);
++                    cavlc_level_tab[suffix_length][i][1] |= next << 4;
++                }
++#endif
+             }else if(prefix + 1 <= LEVEL_TAB_BITS){
+                 cavlc_level_tab[suffix_length][i][0]= prefix+100;
+                 cavlc_level_tab[suffix_length][i][1]= prefix + 1;
+@@ -366,7 +390,7 @@ av_cold void ff_h264_decode_init_vlc(void)
+ 
+     for (int i = 0; i < 15; i++) {
+         total_zeros_vlc[i + 1] =
+-            ff_vlc_init_tables(&state, TOTAL_ZEROS_VLC_BITS, 16,
++            ff_vlc_init_tables(&state, TOTAL_ZEROS_BITS(i + 1), 16,
+                                &total_zeros_len [i][0], 1, 1,
+                                &total_zeros_bits[i][0], 1, 1, 0);
+     }
+@@ -379,6 +403,15 @@ av_cold void ff_h264_decode_init_vlc(void)
+     init_cavlc_level_tab();
+ }
+ 
++static inline int cavlc_level_length(const int8_t entry[2])
++{
++#ifdef BENCH_FF_CAVLC_LEVELS
++    return entry[1] & 15;
++#else
++    return entry[1];
++#endif
++}
++
+ static inline int get_level_prefix(GetBitContext *gb){
+     unsigned int buf;
+     int log;
+@@ -395,48 +428,47 @@ static inline int get_level_prefix(GetBitContext *gb){
+     return log-1;
+ }
+ 
+-/**
+- * Decode a residual block.
+- * @param n block index
+- * @param scantable scantable
+- * @param max_coeff number of coefficients in the block
+- * @return <0 if an error occurred
+- */
+-static int decode_residual(const H264Context *h, H264SliceContext *sl,
++// For sparse blocks, finish the token in the caller before making a stack
++// frame for the coefficients. The default keeps both parts in one function.
++#ifdef BENCH_FF_CAVLC_TOKEN
++#define CAVLC_TOKEN_ATTR   av_always_inline
++#define CAVLC_NONZERO_ATTR av_noinline
++#else
++#define CAVLC_TOKEN_ATTR
++#define CAVLC_NONZERO_ATTR av_always_inline
++#endif
++
++static CAVLC_NONZERO_ATTR int decode_residual_nonzero(const H264Context *h, H264SliceContext *sl,
+                            GetBitContext *gb, int16_t *block, int n,
+                            const uint8_t *scantable, const uint32_t *qmul,
+-                           int max_coeff)
++                           int max_coeff, int coeff_token)
+ {
+     int level[16];
+-    int zeros_left, coeff_token, total_coeff, i, trailing_ones, run_before;
+-
+-    //FIXME put trailing_onex into the context
+-
+-    if(max_coeff <= 8){
+-        if (max_coeff == 4)
+-            coeff_token = get_vlc2(gb, chroma_dc_coeff_token_vlc_table,
+-                                   CHROMA_DC_COEFF_TOKEN_VLC_BITS, 1);
+-        else
+-            coeff_token = get_vlc2(gb, chroma422_dc_coeff_token_vlc_table,
+-                                   CHROMA422_DC_COEFF_TOKEN_VLC_BITS, 1);
+-    }else{
+-        total_coeff = pred_non_zero_count(h, sl, n >= LUMA_DC_BLOCK_INDEX ?
+-                                                 (n - LUMA_DC_BLOCK_INDEX) * 16 : n);
+-        coeff_token = get_vlc2(gb, coeff_token_vlc[total_coeff],
+-                               COEFF_TOKEN_VLC_BITS, 2);
+-    }
+-    total_coeff = coeff_token >> 2;
+-    sl->non_zero_count_cache[scan8[n]] = total_coeff;
++    int zeros_left, i, trailing_ones, run_before;
++    int total_coeff = coeff_token >> 2;
+ 
+-    //FIXME set last_non_zero?
+-
+-    if(total_coeff==0)
+-        return 0;
+     if(total_coeff > (unsigned)max_coeff) {
+         av_log(h->avctx, AV_LOG_ERROR, "corrupted macroblock %d %d (total_coeff=%d)\n", sl->mb_x, sl->mb_y, total_coeff);
+         return -1;
+     }
+ 
++#ifdef BENCH_FF_CAVLC_SINGLE
++    // One trailing +/-1 in a quantized 8-bit AC block. Its sign and its
++    // total_zeros VLC fit in one lookahead. Keep other forms on the usual path.
++    if (coeff_token == 5 && !h->pixel_shift && n < LUMA_DC_BLOCK_INDEX && max_coeff >= 15 &&
++        get_bits_left(gb) >= 1 + TOTAL_ZEROS_BITS(1)) {
++        unsigned bits = show_bits(gb, 1 + TOTAL_ZEROS_BITS(1));
++        VLCElem run = total_zeros_vlc[1][bits & ((1 << TOTAL_ZEROS_BITS(1)) - 1)];
++        if (run.len > 0 && (unsigned)run.sym < max_coeff && get_bits_left(gb) >= 1 + run.len) {
++            int pos = scantable[run.sym];
++            int sign = 1 - 2 * (int)(bits >> TOTAL_ZEROS_BITS(1));
++            skip_bits(gb, 1 + run.len);
++            block[pos] = (int)(sign * qmul[pos] + 32) >> 6;
++            return 0;
++        }
++    }
++#endif
++
+     trailing_ones= coeff_token&3;
+     ff_tlog(h->avctx, "trailing:%d, total:%d\n", trailing_ones, total_coeff);
+     av_assert2(total_coeff<=16);
+@@ -453,7 +485,7 @@ static int decode_residual(const H264Context *h, H264SliceContext *sl,
+         int bitsi= show_bits(gb, LEVEL_TAB_BITS);
+         int level_code= cavlc_level_tab[suffix_length][bitsi][0];
+ 
+-        skip_bits(gb, cavlc_level_tab[suffix_length][bitsi][1]);
++        skip_bits(gb, cavlc_level_length(cavlc_level_tab[suffix_length][bitsi]));
+         if(level_code >= 100){
+             prefix= level_code - 100;
+             if(prefix == LEVEL_TAB_BITS)
+@@ -495,12 +527,36 @@ static int decode_residual(const H264Context *h, H264SliceContext *sl,
+         }
+ 
+         //remaining coefficients have suffix_length > 0
+-        for(i=trailing_ones+1;i<total_coeff;i++) {
++        i = trailing_ones + 1;
++#ifdef BENCH_FF_CAVLC_LEVELS
++        // Consume consecutive short level codes from one lookahead. An escape
++        // stays at its original bit position for the full decoder below.
++        while (i < total_coeff && get_bits_left(gb) >= 24) {
++            unsigned window = show_bits(gb, 24) << 8;
++            int used = 0;
++            int level_code;
++            do {
++                const int8_t *entry = cavlc_level_tab[suffix_length][window >> (32 - LEVEL_TAB_BITS)];
++                level_code = entry[0];
++                if (level_code >= 100)
++                    break;
++                level[i++] = level_code;
++                int len = cavlc_level_length(entry);
++                used += len;
++                window <<= len;
++                suffix_length = entry[1] >> 4;
++            } while (i < total_coeff && used <= 24 - LEVEL_TAB_BITS);
++            skip_bits(gb, used);
++            if (level_code >= 100)
++                break;
++        }
++#endif
++        for(;i<total_coeff;i++) {
+             static const unsigned int suffix_limit[7] = {0,3,6,12,24,48,INT_MAX };
+             int bitsi= show_bits(gb, LEVEL_TAB_BITS);
+             level_code= cavlc_level_tab[suffix_length][bitsi][0];
+ 
+-            skip_bits(gb, cavlc_level_tab[suffix_length][bitsi][1]);
++            skip_bits(gb, cavlc_level_length(cavlc_level_tab[suffix_length][bitsi]));
+             if(level_code >= 100){
+                 prefix= level_code - 100;
+                 if(prefix == LEVEL_TAB_BITS){
+@@ -539,7 +595,7 @@ static int decode_residual(const H264Context *h, H264SliceContext *sl,
+                                       CHROMA422_DC_TOTAL_ZEROS_VLC_BITS, 1);
+         } else {
+             zeros_left = get_vlc2(gb, total_zeros_vlc[total_coeff],
+-                                  TOTAL_ZEROS_VLC_BITS, 1);
++                                  TOTAL_ZEROS_BITS(total_coeff), 1);
+         }
+     }
+ 
+@@ -591,6 +647,61 @@ static int decode_residual(const H264Context *h, H264SliceContext *sl,
+     return 0;
+ }
+ 
++/**
++ * Decode a residual block.
++ * @param n block index
++ * @param scantable scantable
++ * @param max_coeff number of coefficients in the block
++ * @return <0 if an error occurred
++ */
++static CAVLC_TOKEN_ATTR int decode_residual(const H264Context *h, H264SliceContext *sl,
++                           GetBitContext *gb, int16_t *block, int n,
++                           const uint8_t *scantable, const uint32_t *qmul,
++                           int max_coeff)
++{
++    int coeff_token, total_coeff;
++
++    //FIXME put trailing_onex into the context
++
++    if(max_coeff <= 8){
++        if (max_coeff == 4)
++            coeff_token = get_vlc2(gb, chroma_dc_coeff_token_vlc_table,
++                                   CHROMA_DC_COEFF_TOKEN_VLC_BITS, 1);
++        else
++            coeff_token = get_vlc2(gb, chroma422_dc_coeff_token_vlc_table,
++                                   CHROMA422_DC_COEFF_TOKEN_VLC_BITS, CHROMA422_TOKEN_DEPTH);
++    }else{
++        total_coeff = pred_non_zero_count(h, sl, n >= LUMA_DC_BLOCK_INDEX ?
++                                                 (n - LUMA_DC_BLOCK_INDEX) * 16 : n);
++#ifdef BENCH_FF_CAVLC_SHORT_TOKEN
++        // For predicted nC 0/1, '1' is an empty block and '01' is a
++        // single trailing one. All other prefixes use the regular VLC.
++        unsigned prefix = total_coeff < 2 && get_bits_left(gb) >= 2 ? show_bits(gb, 2) : 0;
++        if (prefix >= 2) {
++            skip_bits(gb, 1);
++            sl->non_zero_count_cache[scan8[n]] = 0;
++            return 0;
++        } else if (prefix == 1) {
++            skip_bits(gb, 2);
++            coeff_token = 5;
++        } else
++#endif
++        {
++            coeff_token = get_vlc2(gb, coeff_token_vlc[total_coeff],
++                                   COEFF_TOKEN_VLC_BITS, 2);
++        }
++    }
++    total_coeff = coeff_token >> 2;
++    sl->non_zero_count_cache[scan8[n]] = total_coeff;
++
++    //FIXME set last_non_zero?
++
++    if(total_coeff==0)
++        return 0;
++    return decode_residual_nonzero(h, sl, gb, block, n, scantable, qmul,
++                                   max_coeff, coeff_token);
++}
++
+ static av_always_inline
+ int decode_luma_residual(const H264Context *h, H264SliceContext *sl,
+                          GetBitContext *gb, const uint8_t *scan,
+--- a/libavcodec/h264_loopfilter.c
++++ b/libavcodec/h264_loopfilter.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... loop filter
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -231,6 +232,48 @@ static av_always_inline void filter_mb_edgech(uint8_t *pix, int stride,
+     }
+ }
+ 
++#if defined(BENCH_FF_FILTER_INTRA) || defined(BENCH_FF_FILTER_P16)
++static int p4_filter_without_strength(const H264Context *h, const H264SliceContext *sl)
++{
++    const int type = h->cur_pic.mb_type[sl->mb_xy];
++    if (h->pixel_shift || CHROMA(h) != 1 || !h->ps.sps->frame_mbs_only_flag)
++        return 0;
++#ifdef BENCH_FF_FILTER_INTRA
++    // The intra branch already supplies every boundary strength.
++    if (IS_INTRA(type))
++        return 1;
++#endif
++#ifdef BENCH_FF_FILTER_P16
++    // A single prediction with no luma coefficients has no internal edges.
++    if (sl->slice_type == AV_PICTURE_TYPE_P && sl->list_count == 1 &&
++        IS_16X16(type) && !(sl->cbp & 15))
++        return 1;
++#endif
++    return 0;
++}
++#endif
++
++#ifdef BENCH_FF_FILTER_P16
++static void p4_boundary_strength(int16_t bs[4], const H264SliceContext *sl,
++                                 int along, int across)
++{
++    // Current ref and MV are uniform for this 16x16 prediction.
++    const int first = scan8[0];
++    const int ref = sl->ref_cache[0][first];
++    const int16_t *mv = sl->mv_cache[0][first];
++    for (int lane = 0; lane < 4; lane++) {
++        const int other = first + lane * along - across;
++        const int16_t *neighbor = sl->mv_cache[0][other];
++        if (sl->non_zero_count_cache[other])
++            bs[lane] = 2;
++        else
++            bs[lane] = ref != sl->ref_cache[0][other] ||
++                       (ref != -1 && (FFABS(mv[0] - neighbor[0]) >= 4 ||
++                                      FFABS(mv[1] - neighbor[1]) >= 4));
++    }
++}
++#endif
++
+ static av_always_inline void h264_filter_mb_fast_internal(const H264Context *h,
+                                                           H264SliceContext *sl,
+                                                           int mb_x, int mb_y,
+@@ -363,7 +406,18 @@ static av_always_inline void h264_filter_mb_fast_internal(const H264Context *h,
+             AV_WN64A(bS[0][2], 0x0002000200020002ULL);
+             AV_WN64A(bS[1][0], 0x0002000200020002ULL);
+             AV_WN64A(bS[1][2], 0x0002000200020002ULL);
+-        } else {
++        }
++#ifdef BENCH_FF_FILTER_P16
++        else if (!h->h264dsp.loop_filter_strength) {
++            // The caller selected a progressive, residual-free P16 macroblock.
++            edges = 1;
++            if (left_type && !IS_INTRA(left_type))
++                p4_boundary_strength(bS[0][0], sl, 8, 1);
++            if (top_type && !IS_INTRA(top_type))
++                p4_boundary_strength(bS[1][0], sl, 1, 8);
++        }
++#endif
++        else {
+             int mask_edge1 = (3*(((5*mb_type)>>5)&1)) | (mb_type>>4); //(mb_type & (MB_TYPE_16x16 | MB_TYPE_8x16)) ? 3 : (mb_type & MB_TYPE_16x8) ? 1 : 0;
+             int mask_edge0 = 3*((mask_edge1>>1) & ((5*left_type)>>5)&1); // (mb_type & (MB_TYPE_16x16 | MB_TYPE_8x16)) && (h->left_type[LTOP] & (MB_TYPE_16x16 | MB_TYPE_8x16)) ? 3 : 0;
+             int step =  1+(mb_type>>24); //IS_8x8DCT(mb_type) ? 2 : 1;
+@@ -419,7 +473,11 @@ void ff_h264_filter_mb_fast(const H264Context *h, H264SliceContext *sl,
+                             unsigned int linesize, unsigned int uvlinesize)
+ {
+     av_assert2(!FRAME_MBAFF(h));
+-    if (!h->h264dsp.loop_filter_strength || h->ps.pps->chroma_qp_diff) {
++    int has_strength = !!h->h264dsp.loop_filter_strength;
++#if defined(BENCH_FF_FILTER_INTRA) || defined(BENCH_FF_FILTER_P16)
++    has_strength = has_strength || p4_filter_without_strength(h, sl);
++#endif
++    if (!has_strength || h->ps.pps->chroma_qp_diff) {
+         ff_h264_filter_mb(h, sl, mb_x, mb_y, img_y, img_cb, img_cr, linesize, uvlinesize);
+         return;
+     }
+--- a/libavcodec/h264_mb.c
++++ b/libavcodec/h264_mb.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... decoder
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -102,6 +103,25 @@ static void await_references(const H264Context *h, H264SliceContext *sl)
+     int nrefs[2] = { 0 };
+     int ref, list;
+ 
++#ifdef BENCH_FF_SINGLE_REF_WAIT
++    // One progressive list-0 partition has only one reference and one row to wait for.
++    const int ref0 = sl->ref_cache[0][scan8[0]];
++    if ((unsigned)ref0 < sl->ref_count[0] && IS_16X16(mb_type) && sl->list_count == 1 && IS_DIR(mb_type, 0, 0) &&
++        !FIELD_PICTURE(h) && !MB_FIELD(sl) && !MB_MBAFF(sl)) {
++        const H264Ref *pic = &sl->ref_list[0][ref0];
++        if (!pic->parent->field_picture && (pic->reference & 3) == PICT_FRAME) {
++            const int row = get_lowest_part_list_y(sl, 0, 16, sl->mb_y * 16, 0);
++            // refs[][] below stores signed 16-bit rows. Defer any larger request.
++            if (row <= INT16_MAX) {
++                if (pic->parent->tf.progress != h->cur_pic.tf.progress)
++                    ff_thread_await_progress(&pic->parent->tf,
++                                             FFMIN(row, 16 * h->mb_height - 1), 0);
++                return;
++            }
++        }
++    }
++#endif
++
+     memset(refs, -1, sizeof(refs));
+ 
+     if (IS_16X16(mb_type)) {
+@@ -801,6 +821,15 @@ void ff_h264_hl_decode_mb(const H264Context *h, H264SliceContext *sl)
+ {
+     const int mb_xy   = sl->mb_xy;
+     const int mb_type = h->cur_pic.mb_type[mb_xy];
++#ifdef BENCH_FF_SMALL_SIMPLE_420
++    // Keep the small library, but allow FFmpeg's existing progressive
++    // 8-bit 4:2:0 reconstruction for the same eligible macroblocks.
++    if (CONFIG_SMALL && h->ps.sps->chroma_format_idc == 1 && !h->pixel_shift &&
++        !sl->is_complex && !IS_INTRA_PCM(mb_type) && sl->qscale != 0) {
++        hl_decode_mb_simple_8(h, sl);
++        return;
++    }
++#endif
+     int is_complex    = CONFIG_SMALL || sl->is_complex ||
+                         IS_INTRA_PCM(mb_type) || sl->qscale == 0;
+ 
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... decoder
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -2217,15 +2218,21 @@ int ff_h264_queue_decode_slice(H264Context *h, const H2645NAL *nal,
+             // this slice starts a new field
+             // first decode any pending queued slices
+             if (h->nb_slice_ctx_queued) {
+-                H264SliceContext tmp_ctx;
++                uint8_t *a = (uint8_t *)h->slice_ctx, *b = (uint8_t *)sl;
+ 
+                 ret = ff_h264_execute_decode_slices(h);
+                 if (ret < 0 && (h->avctx->err_recognition & AV_EF_EXPLODE))
+                     return ret;
+ 
+-                memcpy(&tmp_ctx, h->slice_ctx, sizeof(tmp_ctx));
+-                memcpy(h->slice_ctx, sl, sizeof(tmp_ctx));
+-                memcpy(sl, &tmp_ctx, sizeof(tmp_ctx));
++                /* Swap in chunks: a whole H264SliceContext on the stack
++                 * costs ~34 KB in every caller of this function. */
++                for (size_t off = 0; off < sizeof(*sl); off += 256) {
++                    uint8_t tmp[256];
++                    size_t n = FFMIN(sizeof(tmp), sizeof(*sl) - off);
++                    memcpy(tmp, a + off, n);
++                    memcpy(a + off, b + off, n);
++                    memcpy(b + off, tmp, n);
++                }
+                 sl = h->slice_ctx;
+             }
+ 
+@@ -2486,6 +2493,24 @@ static int fill_filter_caches(const H264Context *h, H264SliceContext *sl, int mb
+     if (IS_INTRA(mb_type))
+         return 0;
+ 
++#ifdef BENCH_FF_PSKIP_DEBLOCK
++    // P-skip has one list-0 reference, uniform motion and zero residual.
++    // If its two neighbours in the same slice also skip with identical motion,
++    // every boundary strength is zero. The caller already saved the intra border.
++    if (IS_SKIP(mb_type & top_type & left_type[LTOP]) &&
++        sl->slice_type == AV_PICTURE_TYPE_P && h->ps.sps->frame_mbs_only_flag &&
++        h->ps.sps->chroma_format_idc == 1 &&
++        h->slice_table[mb_xy] == sl->slice_num &&
++        h->slice_table[top_xy] == sl->slice_num &&
++        h->slice_table[left_xy[LTOP]] == sl->slice_num) {
++        const int16_t (*mv)[2] = h->cur_pic.motion_val[0];
++        const uint32_t current = AV_RN32(mv[h->mb2b_xy[mb_xy]]);
++        if (current == AV_RN32(mv[h->mb2b_xy[top_xy]]) &&
++            current == AV_RN32(mv[h->mb2b_xy[left_xy[LTOP]]]))
++            return 1;
++    }
++#endif
++
+     fill_filter_caches_inter(h, sl, mb_type, top_xy, left_xy,
+                              top_type, left_type, mb_xy, 0);
+     if (sl->list_count == 2)
+--- a/libavcodec/h264dsp_template.c
++++ b/libavcodec/h264dsp_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... encoder/decoder
+  * Copyright (c) 2003-2011 Michael Niedermayer <michaelni@gmx.at>
+@@ -263,11 +264,36 @@ static av_always_inline av_flatten void FUNCC(h264_loop_filter_chroma)(uint8_t *
+ }
+ static void FUNCC(h264_v_loop_filter_chroma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
++#if defined(BENCH_FF_CHROMA_EDGE_V) && BIT_DEPTH == 8
++    int bench_pie_try_chroma_edge(uint8_t *, ptrdiff_t, int, int, const int8_t *);
++    if (bench_pie_try_chroma_edge(pix, stride, alpha, beta, tc0))
++        return;
++#endif
+     FUNCC(h264_loop_filter_chroma)(pix, stride, sizeof(pixel), 2, alpha, beta, tc0);
+ }
+ static void FUNCC(h264_h_loop_filter_chroma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
++#if defined(BENCH_FF_CHROMA_EDGE_H) && BIT_DEPTH == 8
++    for (int group = 0; group < 4; group++) {
++        const int tc = tc0[group];
++        if (tc <= 0) {
++            pix += 2 * stride;
++            continue;
++        }
++        for (int lane = 0; lane < 2; lane++, pix += stride) {
++            const int p1 = pix[-2], p0 = pix[-1], q0 = pix[0], q1 = pix[1];
++            const int diff = q0 - p0;
++            const int delta = (4 * diff + p1 - q1 + 4) >> 3;
++            if (delta && FFABS(diff) < alpha && FFABS(p1 - p0) < beta && FFABS(q1 - q0) < beta) {
++                const int clipped = av_clip(delta, -tc, tc);
++                pix[-1] = av_clip_pixel(p0 + clipped);
++                pix[0]  = av_clip_pixel(q0 - clipped);
++            }
++        }
++    }
++#else
+     FUNCC(h264_loop_filter_chroma)(pix, sizeof(pixel), stride, 2, alpha, beta, tc0);
++#endif
+ }
+ static void FUNCC(h264_h_loop_filter_chroma_mbaff)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
+--- a/libavcodec/h264qpel.c
++++ b/libavcodec/h264qpel.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... encoder/decoder
+  * Copyright (c) 2003-2010 Michael Niedermayer <michaelni@gmx.at>
+@@ -26,6 +27,11 @@
+ #define pixeltmp int16_t
+ #define BIT_DEPTH 8
+ #include "h264qpel_template.c"
++#if defined(BENCH_FF_SIMD_HOOKS) || defined(BENCH_FF_S3_FULLPEL) || defined(BENCH_FF_S3_WINDOW)
++void bench_ff_simd_ref_qpel(H264QpelContext *c, int bit_depth);
++void bench_ff_simd_init_qpel(H264QpelContext *c, int bit_depth);
++#define ff_h264qpel_init bench_ff_simd_ref_qpel
++#endif
+ #undef BIT_DEPTH
+ 
+ #define BIT_DEPTH 9
+@@ -118,3 +124,13 @@ av_cold void ff_h264qpel_init(H264QpelContext *c, int bit_depth)
+     ff_h264qpel_init_loongarch(c, bit_depth);
+ #endif
+ }
++
++#if defined(BENCH_FF_SIMD_HOOKS) || defined(BENCH_FF_S3_FULLPEL) || defined(BENCH_FF_S3_WINDOW)
++#undef ff_h264qpel_init
++av_cold void ff_h264qpel_init(H264QpelContext *c, int bit_depth)
++{
++    bench_ff_simd_ref_qpel(c, bit_depth);
++    if (bit_depth == 8)
++        bench_ff_simd_init_qpel(c, bit_depth);
++}
++#endif

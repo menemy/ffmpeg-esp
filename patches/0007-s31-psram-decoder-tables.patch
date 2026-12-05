@@ -1,0 +1,141 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/libavcodec/h264_cavlc.c
++++ b/libavcodec/h264_cavlc.c
+@@ -29,6 +29,7 @@
+ #define CABAC(h) 0
+ #define UNCHECKED_BITSTREAM_READER 1
+ 
++#include "libavutil/esp32s31_bss.h"
+ #include "h264dec.h"
+ #include "h264_mvpred.h"
+ #include "h264data.h"
+@@ -236,7 +237,7 @@ static const uint8_t run_bits[7][16]={
+ };
+ 
+ #define LEVEL_TAB_BITS 8
+-static int8_t cavlc_level_tab[7][1<<LEVEL_TAB_BITS][2];
++static int8_t FF_S31_EXT_BSS(cavlc_level_tab) cavlc_level_tab[7][1<<LEVEL_TAB_BITS][2];
+ 
+ #define CHROMA_DC_COEFF_TOKEN_VLC_BITS 8
+ #ifdef BENCH_FF_COMPACT_422_VLC
+@@ -264,22 +265,22 @@ static int8_t cavlc_level_tab[7][1<<LEVEL_TAB_BITS][2];
+ #define RUN7_VLC_BITS                  6
+ 
+ /// 17 pointers to only four different VLCs
+-static const VLCElem *coeff_token_vlc[17];
++static const VLCElem *FF_S31_EXT_BSS(coeff_token_vlc) coeff_token_vlc[17];
+ 
+-static VLCElem chroma_dc_coeff_token_vlc_table[256];
++static VLCElem FF_S31_EXT_BSS(chroma_dc_coeff_token_vlc_table) chroma_dc_coeff_token_vlc_table[256];
+ 
+-static VLCElem chroma422_dc_coeff_token_vlc_table[CHROMA422_TOKEN_ENTRIES];
++static VLCElem FF_S31_EXT_BSS(chroma422_dc_coeff_token_vlc_table) chroma422_dc_coeff_token_vlc_table[CHROMA422_TOKEN_ENTRIES];
+ 
+-static const VLCElem *total_zeros_vlc[15+1];
++static const VLCElem *FF_S31_EXT_BSS(total_zeros_vlc) total_zeros_vlc[15+1];
+ 
+-static const VLCElem *chroma_dc_total_zeros_vlc[3+1];
++static const VLCElem *FF_S31_EXT_BSS(chroma_dc_total_zeros_vlc) chroma_dc_total_zeros_vlc[3+1];
+ 
+-static const VLCElem *chroma422_dc_total_zeros_vlc[7+1];
++static const VLCElem *FF_S31_EXT_BSS(chroma422_dc_total_zeros_vlc) chroma422_dc_total_zeros_vlc[7+1];
+ 
+-static const VLCElem *run_vlc[6+1];
++static const VLCElem *FF_S31_EXT_BSS(run_vlc) run_vlc[6+1];
+ 
+ // The other pointers to VLCElem point into this array.
+-static VLCElem run7_vlc_table[96 + (6  << RUN_VLC_BITS)
++static VLCElem FF_S31_EXT_BSS(run7_vlc_table) run7_vlc_table[96 + (6  << RUN_VLC_BITS)
+                                  + TOTAL_ZEROS_ENTRIES
+                                  + (3  << CHROMA_DC_TOTAL_ZEROS_VLC_BITS)
+                                  + (7  << CHROMA422_DC_TOTAL_ZEROS_VLC_BITS)
+--- a/libavutil/crc.c
++++ b/libavutil/crc.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * copyright (c) 2006 Michael Niedermayer <michaelni@gmx.at>
+  *
+@@ -18,6 +19,7 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include "libavutil/esp32s31_bss.h"
+ #include "config.h"
+ 
+ #include "thread.h"
+@@ -322,7 +324,7 @@ static const AVCRC av_crc_table[AV_CRC_MAX][257] = {
+ #else
+ #define CRC_TABLE_SIZE 1024
+ #endif
+-static AVCRC av_crc_table[AV_CRC_MAX][CRC_TABLE_SIZE];
++static AVCRC FF_S31_EXT_BSS(av_crc_table) av_crc_table[AV_CRC_MAX][CRC_TABLE_SIZE];
+ 
+ #define DECLARE_CRC_INIT_TABLE_ONCE(id, le, bits, poly)                                       \
+ static AVOnce id ## _once_control = AV_ONCE_INIT;                                             \
+--- /dev/null
++++ b/libavutil/esp32s31_bss.h
+@@ -0,0 +1,14 @@
++/*
++ * Optional external BSS sections for the S31 decoder preset.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef AVUTIL_ESP32S31_BSS_H
++#define AVUTIL_ESP32S31_BSS_H
++
++#ifdef FFMPEG_ESP_S31_PSRAM_TABLES
++#define FF_S31_EXT_BSS(name) __attribute__((section(".ext_ram.bss." #name)))
++#else
++#define FF_S31_EXT_BSS(name)
++#endif
++
++#endif
+--- a/libavutil/log.c
++++ b/libavutil/log.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * log functions
+  * Copyright (c) 2003 Michel Bardiaux
+@@ -24,6 +25,7 @@
+  * logging functions
+  */
+ 
++#include "libavutil/esp32s31_bss.h"
+ #include "config.h"
+ 
+ #if HAVE_UNISTD_H
+@@ -386,7 +388,7 @@ void av_log_default_callback(void* ptr, int level, const char* fmt, va_list vl)
+ {
+     static int print_prefix = 1;
+     static int count;
+-    static char prev[LINE_SZ];
++    static char prev[LINE_SZ] FF_S31_EXT_BSS(ff_log_prev);
+     AVBPrint part[5];
+     char line[LINE_SZ];
+     static int is_atty;
+--- a/libavutil/random_seed.c
++++ b/libavutil/random_seed.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * Copyright (c) 2009 Baptiste Coudurier <baptiste.coudurier@gmail.com>
+  *
+@@ -18,6 +19,7 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include "libavutil/esp32s31_bss.h"
+ #include "config.h"
+ 
+ #if HAVE_UNISTD_H
+@@ -80,7 +82,7 @@ static uint32_t get_generic_seed(void)
+     clock_t last_td = 0;
+     clock_t init_t = 0;
+     static uint64_t i = 0;
+-    static uint32_t buffer[512] = { 0 };
++    static uint32_t buffer[512] FF_S31_EXT_BSS(ff_seed_buffer) = { 0 };
+     unsigned char digest[20];
+     uint64_t last_i = i;
+     int repeats[3] = { 0 };

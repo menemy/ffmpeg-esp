@@ -1,0 +1,681 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/esp-idf/xtensa_pie/fullpel.S
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++// All rows are aligned to 16 bytes. a2=destination, a3=source, a4=stride.
++    .text
++    .align 4
++    .global bench_s3_put16
++    .type bench_s3_put16,@function
++bench_s3_put16:
++    entry a1, 32
++    movi a5, 16
++    loopnez a5, .Lput_end
++        ee.vld.128.xp q0, a3, a4
++        ee.vst.128.xp q0, a2, a4
++.Lput_end:
++    retw.n
++    .size bench_s3_put16, .-bench_s3_put16
++
++    .align 4
++    .global bench_s3_avg16
++    .type bench_s3_avg16,@function
++bench_s3_avg16:
++    entry a1, 32
++    // Load the two masks from the stack as byte broadcasts.
++    movi a6, 127
++    s8i a6, a1, 0
++    movi a6, 128
++    s8i a6, a1, 1
++    mov a6, a1
++    addi a7, a1, 1
++    ee.vldbc.8 q6, a6
++    ee.vldbc.8 q7, a7
++    ssai 1
++    movi a5, 16
++    loopnez a5, .Lavg_end
++        ee.vld.128.xp q0, a3, a4
++        ee.vld.128.ip q1, a2, 0
++        // ceil((a+b)/2) = (a|b) - ((a^b)>>1), independently per byte.
++        ee.orq q2, q0, q1
++        ee.xorq q3, q0, q1
++        ee.vsr.32 q3, q3
++        ee.andq q3, q3, q6
++        // Bias the unsigned minuend to signed bytes to avoid saturation.
++        ee.xorq q2, q2, q7
++        ee.vsubs.s8 q2, q2, q3
++        ee.xorq q2, q2, q7
++        ee.vst.128.xp q2, a2, a4
++.Lavg_end:
++    retw.n
++    .size bench_s3_avg16, .-bench_s3_avg16
+--- /dev/null
++++ b/esp-idf/xtensa_pie/fullpel.c
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Copyright (c) 2026 Maksim Nagaev
++#include <inttypes.h>
++#include "esp_once.h"
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "libavcodec/h264qpel.h"
++#ifdef ESP_PLATFORM
++#include "esp_cpu.h"
++#include "esp_heap_caps.h"
++#endif
++
++void bench_ff_simd_ref_qpel(H264QpelContext *, int);
++void bench_s3_put16(uint8_t *, const uint8_t *, ptrdiff_t);
++void bench_s3_avg16(uint8_t *, const uint8_t *, ptrdiff_t);
++
++static H264QpelContext reference;
++static bool use_put, use_avg;
++static EspOnce probe_once = ESP_ONCE_INIT;
++
++static bool aligned_rows(const uint8_t *dst, const uint8_t *src, ptrdiff_t stride)
++{
++    return (((uintptr_t)dst | (uintptr_t)src | (uintptr_t)stride) & 15) == 0;
++}
++
++static void put16(uint8_t *dst, const uint8_t *src, ptrdiff_t stride)
++{
++    if (aligned_rows(dst, src, stride))
++        bench_s3_put16(dst, src, stride);
++    else
++        reference.put_h264_qpel_pixels_tab[0][0](dst, src, stride);
++}
++
++static void avg16(uint8_t *dst, const uint8_t *src, ptrdiff_t stride)
++{
++    if (aligned_rows(dst, src, stride))
++        bench_s3_avg16(dst, src, stride);
++    else
++        reference.avg_h264_qpel_pixels_tab[0][0](dst, src, stride);
++}
++
++enum { STRIDE = 64, BYTES = STRIDE * 16 + 32 };
++
++static uint8_t *buffer(bool psram)
++{
++#ifdef ESP_PLATFORM
++    uint32_t caps = MALLOC_CAP_8BIT | MALLOC_CAP_SIMD |
++                    (psram ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL);
++    return heap_caps_aligned_alloc(16, BYTES, caps);
++#else
++    (void)psram;
++    return aligned_alloc(16, BYTES);
++#endif
++}
++
++#ifdef ESP_PLATFORM
++static uint32_t cycles(qpel_mc_func kernel, uint8_t *dst, const uint8_t *src)
++{
++    kernel(dst, src, STRIDE);
++    uint32_t start = esp_cpu_get_cycle_count();
++    for (int i = 0; i < 128; ++i)
++        kernel(dst, src, STRIDE);
++    return esp_cpu_get_cycle_count() - start;
++}
++#endif
++
++static bool compare(const char *name, qpel_mc_func ref, qpel_mc_func candidate,
++                    bool src_psram, bool dst_psram, uint8_t *src, uint8_t *dst, uint8_t *expected)
++{
++    // Check the complete destination, including row gaps and trailing canaries.
++    // FFmpeg guarantees an aligned 16-pixel destination but allows any source.
++    for (int offset = 0; offset < 16; ++offset) {
++        for (int i = 0; i < BYTES; ++i)
++            dst[i] = expected[i] = (uint8_t)(i * 47 + (i >> 4) * 19 + offset);
++        ref(expected, src + offset, STRIDE);
++        candidate(dst, src + offset, STRIDE);
++        if (memcmp(dst, expected, BYTES) != 0) {
++            printf("S3PIE,%s,src_psram=%d,dst_psram=%d,offset=%d,mismatch\n",
++                   name, src_psram, dst_psram, offset);
++            return false;
++        }
++    }
++#ifdef ESP_PLATFORM
++    // Keep the lowest interrupt-free cost for each side across alternating trials.
++    uint32_t c = UINT32_MAX, pie = UINT32_MAX;
++    for (int i = 0; i < 6; ++i) {
++        uint32_t a, b;
++        if (i & 1) {
++            b = cycles(candidate, dst, src);
++            a = cycles(ref, dst, src);
++        } else {
++            a = cycles(ref, dst, src);
++            b = cycles(candidate, dst, src);
++        }
++        if (a < c) c = a;
++        if (b < pie) pie = b;
++    }
++    printf("S3PIE,%s,src_psram=%d,dst_psram=%d,crc=ok,c_ticks=%" PRIu32 ",pie_ticks=%" PRIu32 "\n",
++           name, src_psram, dst_psram, c, pie);
++    return (uint64_t)c * 100 >= (uint64_t)pie * 105;
++#else
++    return true;
++#endif
++}
++
++static void probe(void)
++{
++    bench_ff_simd_ref_qpel(&reference, 8);
++    use_put = use_avg = true;
++    for (int sm = 0; sm <= 1; ++sm) {
++        for (int dm = 0; dm <= 1; ++dm) {
++            uint8_t *src = buffer(sm), *dst = buffer(dm), *expected = buffer(dm);
++            if (src && dst && expected) {
++                for (int i = 0; i < BYTES; ++i)
++                    src[i] = (uint8_t)(i * 131 + (i >> 3) * 29);
++                use_put &= compare("put16", reference.put_h264_qpel_pixels_tab[0][0],
++                                   put16, sm, dm, src, dst, expected);
++                use_avg &= compare("avg16", reference.avg_h264_qpel_pixels_tab[0][0],
++                                   avg16, sm, dm, src, dst, expected);
++            } else {
++                printf("S3PIE,src_psram=%d,dst_psram=%d,no_memory\n", sm, dm);
++                use_put = use_avg = false;
++            }
++            free(expected);
++            free(dst);
++            free(src);
++        }
++    }
++    printf("S3PIE,selected,put16=%d,avg16=%d\n", use_put, use_avg);
++}
++
++void bench_s3_fullpel_probe(void)
++{
++    esp_thread_once(&probe_once, probe);
++}
++
++void bench_ff_simd_init_qpel(H264QpelContext *c, int depth)
++{
++    if (depth != 8) return;
++    bench_s3_fullpel_probe();
++    if (use_put) c->put_h264_qpel_pixels_tab[0][0] = put16;
++    if (use_avg) c->avg_h264_qpel_pixels_tab[0][0] = avg16;
++#ifdef FFMPEG_ESP_S3_H264
++    extern void s3_install_put16(H264QpelContext *);
++    s3_install_put16(c);
++#endif
++}
+--- a/libavcodec/cabac.c
++++ b/libavcodec/cabac.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... encoder/decoder
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -29,7 +30,12 @@
+ 
+ #include "cabac.h"
+ 
+-DECLARE_ASM_ALIGNED(1, const uint8_t, ff_h264_cabac_tables)[512 + 4*2*64 + 4*64 + 63] = {
++#ifdef FFMPEG_ESP_S3_H264
++#define S3_CABAC_TABLES __attribute__((section(".dram1")))
++#else
++#define S3_CABAC_TABLES
++#endif
++DECLARE_ASM_ALIGNED(1, const uint8_t, ff_h264_cabac_tables)[512 + 4*2*64 + 4*64 + 63] S3_CABAC_TABLES = {
+     9,8,7,7,6,6,6,6,5,5,5,5,5,5,5,5,
+     4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,
+     3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,
+--- a/libavcodec/cabac_functions.h
++++ b/libavcodec/cabac_functions.h
+@@ -148,10 +148,18 @@ static av_always_inline int get_cabac_inline(CABACContext *c, uint8_t * const st
+     c->range -= RangeLPS;
+     lps_mask= ((c->range<<(CABAC_BITS+1)) - c->low)>>31;
+ 
++#ifdef S3_CABAC_LPS_BRANCH
++    if (lps_mask) {
++        c->low -= c->range << (CABAC_BITS+1);
++        c->range = RangeLPS;
++        s = ~s;
++    }
++#else
+     c->low -= (c->range<<(CABAC_BITS+1)) & lps_mask;
+     c->range += (RangeLPS - c->range) & lps_mask;
+ 
+     s^=lps_mask;
++#endif
+     *state= (ff_h264_mlps_state+128)[s];
+     bit= s&1;
+ 
+--- a/libavcodec/h264_cabac.c
++++ b/libavcodec/h264_cabac.c
+@@ -41,7 +41,18 @@
+ #ifdef BENCH_FF_CABAC_CLZ
+ #define H264_P4_CABAC_CLZ 1
+ #endif
++#ifdef FFMPEG_ESP_S3_H264
++#define S3_CABAC_IRAM __attribute__((section(".iram1")))
++static void refill2(CABACContext *c) __attribute__((noinline));
++static int get_cabac_noinline(CABACContext *c, uint8_t * const state) S3_CABAC_IRAM;
++#define S3_CABAC_LPS_BRANCH 1
++#else
++#define S3_CABAC_IRAM
++#endif
+ #include "cabac_functions.h"
++#ifdef FFMPEG_ESP_S3_H264
++#define get_cabac get_cabac_noinline
++#endif
+ #if defined(BENCH_FF_CABAC_MPS_STATE) || defined(BENCH_FF_CABAC_MPS_EXIT)
+ #include "h264_cabac_p4.h"
+ #endif
+@@ -1811,7 +1822,7 @@ decode_cabac_residual_internal(const H264Context *h, H264SliceContext *sl,
+ 
+ }
+ 
+-static av_noinline void decode_cabac_residual_dc_internal(const H264Context *h,
++static av_noinline S3_CABAC_IRAM void decode_cabac_residual_dc_internal(const H264Context *h,
+                                                           H264SliceContext *sl,
+                                                           int16_t *block,
+                                                           int cat, int n,
+@@ -1831,7 +1842,7 @@ static av_noinline void decode_cabac_residual_dc_internal_422(const H264Context
+     decode_cabac_residual_internal(h, sl, block, cat, n, scantable, NULL, max_coeff, 1, 1);
+ }
+ 
+-static av_noinline void decode_cabac_residual_nondc_internal(const H264Context *h,
++static av_noinline S3_CABAC_IRAM void decode_cabac_residual_nondc_internal(const H264Context *h,
+                                                              H264SliceContext *sl,
+                                                              int16_t *block,
+                                                              int cat, int n,
+@@ -1953,7 +1964,7 @@ static av_always_inline void decode_cabac_luma_residual(const H264Context *h, H2
+  * Decode a macroblock.
+  * @return 0 if OK, ER_AC_ERROR / ER_DC_ERROR / ER_MV_ERROR if an error is noticed
+  */
+-int ff_h264_decode_mb_cabac(const H264Context *h, H264SliceContext *sl)
++S3_CABAC_IRAM int ff_h264_decode_mb_cabac(const H264Context *h, H264SliceContext *sl)
+ {
+     const SPS *sps = h->ps.sps;
+     int mb_xy;
+--- a/libavcodec/h264_loopfilter.c
++++ b/libavcodec/h264_loopfilter.c
+@@ -771,6 +771,9 @@ static av_always_inline void filter_mb_dir(const H264Context *h, H264SliceContex
+     }
+ }
+ 
++#ifdef FFMPEG_ESP_S3_H264
++__attribute__((section(".iram1")))
++#endif
+ void ff_h264_filter_mb(const H264Context *h, H264SliceContext *sl,
+                        int mb_x, int mb_y,
+                        uint8_t *img_y, uint8_t *img_cb, uint8_t *img_cr,
+--- a/libavcodec/h264_mb_template.c
++++ b/libavcodec/h264_mb_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... decoder
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -38,6 +39,9 @@
+ #define CHROMA_IDC 2
+ #include "h264_mc_template.c"
+ 
++#if SIMPLE && BITS == 8 && defined(FFMPEG_ESP_S3_H264)
++__attribute__((section(".iram1")))
++#endif
+ static av_noinline void FUNC(hl_decode_mb)(const H264Context *h, H264SliceContext *sl)
+ {
+     const int mb_x    = sl->mb_x;
+--- a/libavcodec/h264_mc_template.c
++++ b/libavcodec/h264_mc_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... decoder
+  * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+@@ -34,6 +35,9 @@
+ #undef  mc_part
+ #define mc_part MCFUNC(mc_part)
+ 
++#if SIMPLE && BITS == 8 && CHROMA_IDC == 1 && defined(FFMPEG_ESP_S3_H264)
++__attribute__((section(".iram1")))
++#endif
+ static void mc_part(const H264Context *h, H264SliceContext *sl,
+                     int n, int square,
+                     int height, int delta,
+--- a/libavcodec/h264chroma_template.c
++++ b/libavcodec/h264chroma_template.c
+@@ -25,6 +25,35 @@
+ 
+ #include "libavutil/avassert.h"
+ #include "bit_depth_template.c"
++#undef S3_CHROMA_MC8
++#if BIT_DEPTH == 8 && defined(FFMPEG_ESP_S3_H264)
++#define S3_CHROMA_MC8 __attribute__((section(".iram1")))
++#else
++#define S3_CHROMA_MC8
++#endif
++#undef S3_CHROMA_COPY8
++#ifdef FFMPEG_ESP_S3_H264
++#define S3_CHROMA_COPY8(COPY8) \
++    if (COPY8 && sizeof(pixel) == 1 && !x && !y) {\
++        if ((((uintptr_t)dst | (uintptr_t)src | (uintptr_t)stride) & 3) == 0) {\
++            for (int row = 0; row < h; ++row) {\
++                __builtin_memcpy(__builtin_assume_aligned(dst, 4),\
++                                 __builtin_assume_aligned(src, 4), 8);\
++                dst += stride;\
++                src += stride;\
++            }\
++            return;\
++        }\
++        for (int row = 0; row < h; ++row) {\
++            __builtin_memcpy(dst, src, 8);\
++            dst += stride;\
++            src += stride;\
++        }\
++        return;\
++    }
++#else
++#define S3_CHROMA_COPY8(COPY8)
++#endif
+ 
+ #if defined(BENCH_FF_CHROMA8_INTEGER_COPY) && BIT_DEPTH == 8
+ #define BENCH_COPY_put_() do { \
+@@ -77,7 +106,7 @@
+ #endif
+ #define BENCH_DIAGONAL_avg_() ((void)0)
+ 
+-#define H264_CHROMA_MC(OPNAME, OP)\
++#define H264_CHROMA_MC(OPNAME, OP, COPY8)\
+ MC2_STATIC void FUNCC(ff_ ## OPNAME ## h264_chroma_mc2)(uint8_t *_dst, const uint8_t *_src, ptrdiff_t stride, int h, int x, int y)\
+ {\
+     pixel *dst = (pixel*)_dst;\
+@@ -117,7 +146,7 @@ MC2_STATIC void FUNCC(ff_ ## OPNAME ## h264_chroma_mc2)(uint8_t *_dst, const uin
+     }\
+ }\
+ \
+-static void FUNCC(OPNAME ## h264_chroma_mc4)(uint8_t *_dst, const uint8_t *_src, ptrdiff_t stride, int h, int x, int y)\
++static S3_CHROMA_MC8 void FUNCC(OPNAME ## h264_chroma_mc4)(uint8_t *_dst, const uint8_t *_src, ptrdiff_t stride, int h, int x, int y)\
+ {\
+     pixel *dst = (pixel*)_dst;\
+     const pixel *src = (const pixel*)_src;\
+@@ -162,10 +191,11 @@ static void FUNCC(OPNAME ## h264_chroma_mc4)(uint8_t *_dst, const uint8_t *_src,
+     }\
+ }\
+ \
+-static void FUNCC(OPNAME ## h264_chroma_mc8)(uint8_t *_dst, const uint8_t *_src, ptrdiff_t stride, int h, int x, int y)\
++static S3_CHROMA_MC8 void FUNCC(OPNAME ## h264_chroma_mc8)(uint8_t *_dst, const uint8_t *_src, ptrdiff_t stride, int h, int x, int y)\
+ {\
+     pixel *dst = (pixel*)_dst;\
+     const pixel *src = (const pixel*)_src;\
++    S3_CHROMA_COPY8(COPY8)\
+     const int A=(8-x)*(8-y);\
+     const int B=(  x)*(8-y);\
+     const int C=(8-x)*(  y);\
+@@ -224,8 +254,8 @@ static void FUNCC(OPNAME ## h264_chroma_mc8)(uint8_t *_dst, const uint8_t *_src,
+ #define op_avg(a, b) a = (((a)+(((b) + 32)>>6)+1)>>1)
+ #define op_put(a, b) a = (((b) + 32)>>6)
+ 
+-H264_CHROMA_MC(put_       , op_put)
+-H264_CHROMA_MC(avg_       , op_avg)
++H264_CHROMA_MC(put_       , op_put, 1)
++H264_CHROMA_MC(avg_       , op_avg, 0)
+ #undef op_avg
+ #undef op_put
+ #undef BENCH_COPY_put_
+--- a/libavcodec/h264dsp_template.c
++++ b/libavcodec/h264dsp_template.c
+@@ -27,6 +27,12 @@
+  */
+ 
+ #include "bit_depth_template.c"
++#undef S3_HOT_8
++#if BIT_DEPTH == 8 && defined(FFMPEG_ESP_S3_H264)
++#define S3_HOT_8 __attribute__((section(".iram1")))
++#else
++#define S3_HOT_8
++#endif
+ 
+ #define op_scale1(x)  block[x] = av_clip_pixel( (block[x]*weight + offset) >> log2_denom )
+ #define op_scale2(x)  dst[x] = av_clip_pixel( (src[x]*weights + dst[x]*weightd + offset) >> (log2_denom+1))
+@@ -150,11 +156,11 @@ static av_always_inline av_flatten void FUNCC(h264_loop_filter_luma)(uint8_t *p_
+         }
+     }
+ }
+-static void FUNCC(h264_v_loop_filter_luma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
++static S3_HOT_8 void FUNCC(h264_v_loop_filter_luma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
+     FUNCC(h264_loop_filter_luma)(pix, stride, sizeof(pixel), 4, alpha, beta, tc0);
+ }
+-static void FUNCC(h264_h_loop_filter_luma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
++static S3_HOT_8 void FUNCC(h264_h_loop_filter_luma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
+     FUNCC(h264_loop_filter_luma)(pix, sizeof(pixel), stride, 4, alpha, beta, tc0);
+ }
+@@ -216,11 +222,11 @@ static av_always_inline av_flatten void FUNCC(h264_loop_filter_luma_intra)(uint8
+         pix += ystride;
+     }
+ }
+-static void FUNCC(h264_v_loop_filter_luma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
++static S3_HOT_8 void FUNCC(h264_v_loop_filter_luma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
+ {
+     FUNCC(h264_loop_filter_luma_intra)(pix, stride, sizeof(pixel), 4, alpha, beta);
+ }
+-static void FUNCC(h264_h_loop_filter_luma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
++static S3_HOT_8 void FUNCC(h264_h_loop_filter_luma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
+ {
+     FUNCC(h264_loop_filter_luma_intra)(pix, sizeof(pixel), stride, 4, alpha, beta);
+ }
+@@ -262,7 +268,7 @@ static av_always_inline av_flatten void FUNCC(h264_loop_filter_chroma)(uint8_t *
+         }
+     }
+ }
+-static void FUNCC(h264_v_loop_filter_chroma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
++static S3_HOT_8 void FUNCC(h264_v_loop_filter_chroma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
+ #if defined(BENCH_FF_CHROMA_EDGE_V) && BIT_DEPTH == 8
+     int bench_pie_try_chroma_edge(uint8_t *, ptrdiff_t, int, int, const int8_t *);
+@@ -271,7 +277,7 @@ static void FUNCC(h264_v_loop_filter_chroma)(uint8_t *pix, ptrdiff_t stride, int
+ #endif
+     FUNCC(h264_loop_filter_chroma)(pix, stride, sizeof(pixel), 2, alpha, beta, tc0);
+ }
+-static void FUNCC(h264_h_loop_filter_chroma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
++static S3_HOT_8 void FUNCC(h264_h_loop_filter_chroma)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta, int8_t *tc0)
+ {
+ #if defined(BENCH_FF_CHROMA_EDGE_H) && BIT_DEPTH == 8
+     for (int group = 0; group < 4; group++) {
+@@ -332,11 +338,11 @@ static av_always_inline av_flatten void FUNCC(h264_loop_filter_chroma_intra)(uin
+         pix += ystride;
+     }
+ }
+-static void FUNCC(h264_v_loop_filter_chroma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
++static S3_HOT_8 void FUNCC(h264_v_loop_filter_chroma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
+ {
+     FUNCC(h264_loop_filter_chroma_intra)(pix, stride, sizeof(pixel), 2, alpha, beta);
+ }
+-static void FUNCC(h264_h_loop_filter_chroma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
++static S3_HOT_8 void FUNCC(h264_h_loop_filter_chroma_intra)(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)
+ {
+     FUNCC(h264_loop_filter_chroma_intra)(pix, sizeof(pixel), stride, 2, alpha, beta);
+ }
+--- a/libavcodec/h264idct_template.c
++++ b/libavcodec/h264idct_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.264 IDCT
+  * Copyright (c) 2004-2011 Michael Niedermayer <michaelni@gmx.at>
+@@ -26,11 +27,17 @@
+  */
+ 
+ #include "bit_depth_template.c"
++#undef S3_HOT_8
++#if BIT_DEPTH == 8 && defined(FFMPEG_ESP_S3_H264)
++#define S3_HOT_8 __attribute__((section(".iram1")))
++#else
++#define S3_HOT_8
++#endif
+ #include "libavutil/common.h"
+ #include "h264_parse.h"
+ #include "h264idct.h"
+ 
+-void FUNCC(ff_h264_idct_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
++S3_HOT_8 void FUNCC(ff_h264_idct_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
+ {
+     int i;
+     pixel *dst = (pixel*)_dst;
+@@ -66,7 +73,7 @@ void FUNCC(ff_h264_idct_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
+     memset(block, 0, 16 * sizeof(dctcoef));
+ }
+ 
+-void FUNCC(ff_h264_idct8_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
++S3_HOT_8 void FUNCC(ff_h264_idct8_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
+ {
+     int i;
+     pixel *dst = (pixel*)_dst;
+@@ -142,7 +149,7 @@ void FUNCC(ff_h264_idct8_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
+ }
+ 
+ // assumes all AC coefs are 0
+-void FUNCC(ff_h264_idct_dc_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
++S3_HOT_8 void FUNCC(ff_h264_idct_dc_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
+ {
+     int i, j;
+     pixel *dst = (pixel*)_dst;
+@@ -150,6 +157,9 @@ void FUNCC(ff_h264_idct_dc_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride
+     int dc = (block[0] + 32) >> 6;
+     stride /= sizeof(pixel);
+     block[0] = 0;
++#if BIT_DEPTH == 8 && defined(S3_CODEC_BENCH)
++    if (s3_reconstruct(_dst, stride, dc, 4)) return;
++#endif
+     for( j = 0; j < 4; j++ )
+     {
+         for( i = 0; i < 4; i++ )
+@@ -158,13 +168,16 @@ void FUNCC(ff_h264_idct_dc_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride
+     }
+ }
+ 
+-void FUNCC(ff_h264_idct8_dc_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
++S3_HOT_8 void FUNCC(ff_h264_idct8_dc_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t stride)
+ {
+     int i, j;
+     pixel *dst = (pixel*)_dst;
+     dctcoef *block = (dctcoef*)_block;
+     int dc = (block[0] + 32) >> 6;
+     block[0] = 0;
++#if BIT_DEPTH == 8 && defined(S3_CODEC_BENCH)
++    if (s3_reconstruct(_dst, stride, dc, 8)) return;
++#endif
+     stride /= sizeof(pixel);
+     for( j = 0; j < 8; j++ )
+     {
+@@ -174,7 +187,7 @@ void FUNCC(ff_h264_idct8_dc_add)(uint8_t *_dst, int16_t *_block, ptrdiff_t strid
+     }
+ }
+ 
+-void FUNCC(ff_h264_idct_add16)(uint8_t *dst, const int *block_offset,
++S3_HOT_8 void FUNCC(ff_h264_idct_add16)(uint8_t *dst, const int *block_offset,
+                                int16_t *block, ptrdiff_t stride,
+                                const uint8_t nnzc[5 * 8])
+ {
+@@ -188,7 +201,7 @@ void FUNCC(ff_h264_idct_add16)(uint8_t *dst, const int *block_offset,
+     }
+ }
+ 
+-void FUNCC(ff_h264_idct_add16intra)(uint8_t *dst, const int *block_offset,
++S3_HOT_8 void FUNCC(ff_h264_idct_add16intra)(uint8_t *dst, const int *block_offset,
+                                     int16_t *block, ptrdiff_t stride,
+                                     const uint8_t nnzc[5 * 8])
+ {
+@@ -199,7 +212,7 @@ void FUNCC(ff_h264_idct_add16intra)(uint8_t *dst, const int *block_offset,
+     }
+ }
+ 
+-void FUNCC(ff_h264_idct8_add4)(uint8_t *dst, const int *block_offset,
++S3_HOT_8 void FUNCC(ff_h264_idct8_add4)(uint8_t *dst, const int *block_offset,
+                                int16_t *block, ptrdiff_t stride,
+                                const uint8_t nnzc[5 * 8])
+ {
+@@ -213,7 +226,7 @@ void FUNCC(ff_h264_idct8_add4)(uint8_t *dst, const int *block_offset,
+     }
+ }
+ 
+-void FUNCC(ff_h264_idct_add8)(uint8_t **dest, const int *block_offset, int16_t *block,
++S3_HOT_8 void FUNCC(ff_h264_idct_add8)(uint8_t **dest, const int *block_offset, int16_t *block,
+                               ptrdiff_t stride, const uint8_t nnzc[15*8])
+ {
+     int i, j;
+--- a/libavcodec/h264pred_template.c
++++ b/libavcodec/h264pred_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... encoder/decoder
+  * Copyright (c) 2003-2011 Michael Niedermayer <michaelni@gmx.at>
+@@ -31,6 +32,13 @@
+ 
+ #include "bit_depth_template.c"
+ 
++#undef S3_INTRA_IRAM
++#if BIT_DEPTH == 8 && defined(FFMPEG_ESP_S3_H264)
++#define S3_INTRA_IRAM __attribute__((section(".iram1")))
++#else
++#define S3_INTRA_IRAM
++#endif
++
+ static void FUNCC(pred4x4_vertical)(uint8_t *_src, const uint8_t *topright,
+                                     ptrdiff_t _stride)
+ {
+@@ -300,7 +308,7 @@ static void FUNCC(pred4x4_horizontal_down)(uint8_t *_src,
+     src[1+3*stride]=(l1 + 2*l2 + l3 + 2)>>2;
+ }
+ 
+-static void FUNCC(pred16x16_vertical)(uint8_t *_src, ptrdiff_t _stride)
++static S3_INTRA_IRAM void FUNCC(pred16x16_vertical)(uint8_t *_src, ptrdiff_t _stride)
+ {
+     int i;
+     pixel *src = (pixel*)_src;
+@@ -318,7 +326,7 @@ static void FUNCC(pred16x16_vertical)(uint8_t *_src, ptrdiff_t _stride)
+     }
+ }
+ 
+-static void FUNCC(pred16x16_horizontal)(uint8_t *_src, ptrdiff_t stride)
++static S3_INTRA_IRAM void FUNCC(pred16x16_horizontal)(uint8_t *_src, ptrdiff_t stride)
+ {
+     int i;
+     pixel *src = (pixel*)_src;
+@@ -343,7 +351,7 @@ static void FUNCC(pred16x16_horizontal)(uint8_t *_src, ptrdiff_t stride)
+         src += stride;\
+     }
+ 
+-static void FUNCC(pred16x16_dc)(uint8_t *_src, ptrdiff_t stride)
++static S3_INTRA_IRAM void FUNCC(pred16x16_dc)(uint8_t *_src, ptrdiff_t stride)
+ {
+     int i, dc=0;
+     pixel *src = (pixel*)_src;
+@@ -362,7 +370,7 @@ static void FUNCC(pred16x16_dc)(uint8_t *_src, ptrdiff_t stride)
+     PREDICT_16x16_DC(dcsplat);
+ }
+ 
+-static void FUNCC(pred16x16_left_dc)(uint8_t *_src, ptrdiff_t stride)
++static S3_INTRA_IRAM void FUNCC(pred16x16_left_dc)(uint8_t *_src, ptrdiff_t stride)
+ {
+     int i, dc=0;
+     pixel *src = (pixel*)_src;
+@@ -377,7 +385,7 @@ static void FUNCC(pred16x16_left_dc)(uint8_t *_src, ptrdiff_t stride)
+     PREDICT_16x16_DC(dcsplat);
+ }
+ 
+-static void FUNCC(pred16x16_top_dc)(uint8_t *_src, ptrdiff_t stride)
++static S3_INTRA_IRAM void FUNCC(pred16x16_top_dc)(uint8_t *_src, ptrdiff_t stride)
+ {
+     int i, dc=0;
+     pixel *src = (pixel*)_src;
+@@ -455,7 +463,7 @@ static inline void FUNCC(pred16x16_plane_compat)(uint8_t *_src,
+   }
+ }
+ 
+-static void FUNCC(pred16x16_plane)(uint8_t *src, ptrdiff_t stride)
++static S3_INTRA_IRAM void FUNCC(pred16x16_plane)(uint8_t *src, ptrdiff_t stride)
+ {
+     FUNCC(pred16x16_plane_compat)(src, stride, 0, 0);
+ }

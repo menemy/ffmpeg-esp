@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Maksim Nagaev
+#
+# Four input selectors, so that scripts/pin-iram-order.py can keep them in the
+# measured order: the residual reader, the other CABAC routines, the two qpel
+# routines used most, then the horizontal qpel filter.
+[sections:ffmpeg_esp_s31_residual]
+entries:
+    .text.decode_cabac_residual_nondc_internal
+
+[sections:ffmpeg_esp_s31_cabac]
+entries:
+    .text.ff_h264_decode_mb_cabac
+    .text.p4_get_cabac
+    .text.get_cabac_noinline
+    .text.p4_linear_significance
+    .text.decode_cabac_mb_mvd
+
+[scheme:ffmpeg_esp_s31_cabac_iram]
+entries:
+    ffmpeg_esp_s31_cabac -> iram0_text
+    ffmpeg_esp_s31_residual -> iram0_text
+
+[sections:ffmpeg_esp_s31_qpel]
+entries:
+    .text.put_h264_qpel8_v_lowpass_8
+    .text.put_h264_qpel16_mc00_8_c
+
+[sections:ffmpeg_esp_s31_qpel_h]
+entries:
+    .text.put_h264_qpel8_h_lowpass_8
+
+[scheme:ffmpeg_esp_s31_qpel_iram]
+entries:
+    ffmpeg_esp_s31_qpel_h -> iram0_text
+    ffmpeg_esp_s31_qpel -> iram0_text
+
+[mapping:ffmpeg_esp_s31_h264]
+archive: libavcodec.a
+entries:
+    h264_cabac (ffmpeg_esp_s31_cabac_iram)
+    h264qpel (ffmpeg_esp_s31_qpel_iram)

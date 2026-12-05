@@ -1,0 +1,271 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -1,3 +1,4 @@
++# Modified by the ffmpeg-esp port on 2026-12-05.
+ NAME = avcodec
+ DESC = FFmpeg codec library
+ 
+@@ -1461,3 +1462,7 @@ $(SUBDIR)pcm.o: $(SUBDIR)pcm_tables.h
+ $(SUBDIR)qdm2.o: $(SUBDIR)qdm2_tables.h
+ $(SUBDIR)sinewin.o: $(SUBDIR)sinewin_tables.h
+ endif
++
++ifneq ($(filter -DBENCH_FF_H264MB_O3=1,$(CFLAGS)),)
++$(SUBDIR)h264_mb.o: CFLAGS += -O3
++endif
+--- a/libavcodec/h264chroma.c
++++ b/libavcodec/h264chroma.c
+@@ -21,6 +21,18 @@
+ #include "libavutil/attributes.h"
+ #include "h264chroma.h"
+ 
++#ifdef BENCH_FF_CHROMA8_ALIGN64
++static void put_h264_chroma_mc8_8_c(uint8_t *dst, const uint8_t *src,
++                                   ptrdiff_t stride, int h, int x, int y)
++    __attribute__((aligned(64)));
++#endif
++
++#ifdef BENCH_FF_CHROMA8_PUT_O3
++static void put_h264_chroma_mc8_8_c(uint8_t *dst, const uint8_t *src,
++                                   ptrdiff_t stride, int h, int x, int y)
++    __attribute__((optimize("O3")));
++#endif
++
+ #define BIT_DEPTH 8
+ #define MC2_STATIC
+ #include "h264chroma_template.c"
+--- a/libavcodec/h264chroma_template.c
++++ b/libavcodec/h264chroma_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * Copyright (c) 2000, 2001 Fabrice Bellard
+  * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
+@@ -25,6 +26,57 @@
+ #include "libavutil/avassert.h"
+ #include "bit_depth_template.c"
+ 
++#if defined(BENCH_FF_CHROMA8_INTEGER_COPY) && BIT_DEPTH == 8
++#define BENCH_COPY_put_() do { \
++    if (!(x | y)) { \
++        for (int row = 0; row < h; row++) { \
++            __builtin_memcpy(dst, src, 8); \
++            dst += stride; \
++            src += stride; \
++        } \
++        return; \
++    } \
++} while (0)
++#else
++#define BENCH_COPY_put_() ((void)0)
++#endif
++#define BENCH_COPY_avg_() ((void)0)
++
++#if defined(BENCH_FF_CHROMA8_DIAGONAL_HALF) && defined(BENCH_FF_CHROMA8_COLUMN_SUM) && BIT_DEPTH == 8
++#define BENCH_DIAGONAL_put_() do { \
++    if (x == 4 && y == 4) { \
++        for (int row = 0; row < h; row++) { \
++            int left = src[0] + src[stride]; \
++            for (int col = 0; col < 8; col++) { \
++                int right = src[col + 1] + src[stride + col + 1]; \
++                dst[col] = (left + right + 2) >> 2; \
++                left = right; \
++            } \
++            dst += stride; \
++            src += stride; \
++        } \
++        return; \
++    } \
++} while (0)
++#elif defined(BENCH_FF_CHROMA8_DIAGONAL_HALF) && BIT_DEPTH == 8
++#define BENCH_DIAGONAL_put_() do { \
++    if (x == 4 && y == 4) { \
++        for (int row = 0; row < h; row++) { \
++            for (int col = 0; col < 8; col++) { \
++                int sum = src[col] + src[col + 1] + src[stride + col] + src[stride + col + 1]; \
++                dst[col] = (sum + 2) >> 2; \
++            } \
++            dst += stride; \
++            src += stride; \
++        } \
++        return; \
++    } \
++} while (0)
++#else
++#define BENCH_DIAGONAL_put_() ((void)0)
++#endif
++#define BENCH_DIAGONAL_avg_() ((void)0)
++
+ #define H264_CHROMA_MC(OPNAME, OP)\
+ MC2_STATIC void FUNCC(ff_ ## OPNAME ## h264_chroma_mc2)(uint8_t *_dst, const uint8_t *_src, ptrdiff_t stride, int h, int x, int y)\
+ {\
+@@ -123,6 +175,8 @@ static void FUNCC(OPNAME ## h264_chroma_mc8)(uint8_t *_dst, const uint8_t *_src,
+     \
+     av_assert2(x<8 && y<8 && x>=0 && y>=0);\
+ \
++    BENCH_COPY_##OPNAME();\
++    BENCH_DIAGONAL_##OPNAME();\
+     if(D){\
+         for(i=0; i<h; i++){\
+             OP(dst[0], (A*src[0] + B*src[1] + C*src[stride+0] + D*src[stride+1]));\
+@@ -174,3 +228,7 @@ H264_CHROMA_MC(put_       , op_put)
+ H264_CHROMA_MC(avg_       , op_avg)
+ #undef op_avg
+ #undef op_put
++#undef BENCH_COPY_put_
++#undef BENCH_COPY_avg_
++#undef BENCH_DIAGONAL_put_
++#undef BENCH_DIAGONAL_avg_
+--- a/libavcodec/h264qpel_template.c
++++ b/libavcodec/h264qpel_template.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * H.26L/H.264/AVC/JVT/14496-10/... encoder/decoder
+  * Copyright (c) 2003-2010 Michael Niedermayer <michaelni@gmx.at>
+@@ -74,7 +75,7 @@ static inline void FUNC(copy_block16)(uint8_t *dst, const uint8_t *restrict src,
+     }
+ }
+ 
+-#define H264_LOWPASS(OPNAME, OP, OP2) \
++#define H264_LOWPASS(OPNAME, OP, OP2, H8_FILTER, V8_FILTER, H4_FILTER, V4_FILTER) \
+ static void FUNC(OPNAME ## h264_qpel4_h_lowpass)(uint8_t *_dst, const uint8_t *restrict _src, ptrdiff_t dstStride, ptrdiff_t srcStride)\
+ {\
+     const int h=4;\
+@@ -85,10 +86,10 @@ static void FUNC(OPNAME ## h264_qpel4_h_lowpass)(uint8_t *_dst, const uint8_t *r
+     srcStride >>= sizeof(pixel)-1;\
+     for(i=0; i<h; i++)\
+     {\
+-        OP(dst[0], (src[0]+src[1])*20 - (src[-1]+src[2])*5 + (src[-2]+src[3]));\
+-        OP(dst[1], (src[1]+src[2])*20 - (src[0 ]+src[3])*5 + (src[-1]+src[4]));\
+-        OP(dst[2], (src[2]+src[3])*20 - (src[1 ]+src[4])*5 + (src[0 ]+src[5]));\
+-        OP(dst[3], (src[3]+src[4])*20 - (src[2 ]+src[5])*5 + (src[1 ]+src[6]));\
++        OP(dst[0], H4_FILTER(src[0]+src[1], src[-1]+src[2], src[-2]+src[3]));\
++        OP(dst[1], H4_FILTER(src[1]+src[2], src[0 ]+src[3], src[-1]+src[4]));\
++        OP(dst[2], H4_FILTER(src[2]+src[3], src[1 ]+src[4], src[0 ]+src[5]));\
++        OP(dst[3], H4_FILTER(src[3]+src[4], src[2 ]+src[5], src[1 ]+src[6]));\
+         dst+=dstStride;\
+         src+=srcStride;\
+     }\
+@@ -113,10 +114,10 @@ static void FUNC(OPNAME ## h264_qpel4_v_lowpass)(uint8_t *_dst, const uint8_t *r
+         const int src4= src[4 *srcStride];\
+         const int src5= src[5 *srcStride];\
+         const int src6= src[6 *srcStride];\
+-        OP(dst[0*dstStride], (src0+src1)*20 - (srcA+src2)*5 + (srcB+src3));\
+-        OP(dst[1*dstStride], (src1+src2)*20 - (src0+src3)*5 + (srcA+src4));\
+-        OP(dst[2*dstStride], (src2+src3)*20 - (src1+src4)*5 + (src0+src5));\
+-        OP(dst[3*dstStride], (src3+src4)*20 - (src2+src5)*5 + (src1+src6));\
++        OP(dst[0*dstStride], V4_FILTER(src0+src1, srcA+src2, srcB+src3));\
++        OP(dst[1*dstStride], V4_FILTER(src1+src2, src0+src3, srcA+src4));\
++        OP(dst[2*dstStride], V4_FILTER(src2+src3, src1+src4, src0+src5));\
++        OP(dst[3*dstStride], V4_FILTER(src3+src4, src2+src5, src1+src6));\
+         dst++;\
+         src++;\
+     }\
+@@ -173,14 +174,14 @@ static void FUNC(OPNAME ## h264_qpel8_h_lowpass)(uint8_t *_dst, const uint8_t *r
+     srcStride >>= sizeof(pixel)-1;\
+     for(i=0; i<h; i++)\
+     {\
+-        OP(dst[0], (src[0]+src[1])*20 - (src[-1]+src[2])*5 + (src[-2]+src[3 ]));\
+-        OP(dst[1], (src[1]+src[2])*20 - (src[0 ]+src[3])*5 + (src[-1]+src[4 ]));\
+-        OP(dst[2], (src[2]+src[3])*20 - (src[1 ]+src[4])*5 + (src[0 ]+src[5 ]));\
+-        OP(dst[3], (src[3]+src[4])*20 - (src[2 ]+src[5])*5 + (src[1 ]+src[6 ]));\
+-        OP(dst[4], (src[4]+src[5])*20 - (src[3 ]+src[6])*5 + (src[2 ]+src[7 ]));\
+-        OP(dst[5], (src[5]+src[6])*20 - (src[4 ]+src[7])*5 + (src[3 ]+src[8 ]));\
+-        OP(dst[6], (src[6]+src[7])*20 - (src[5 ]+src[8])*5 + (src[4 ]+src[9 ]));\
+-        OP(dst[7], (src[7]+src[8])*20 - (src[6 ]+src[9])*5 + (src[5 ]+src[10]));\
++        OP(dst[0], H8_FILTER(src[0]+src[1], src[-1]+src[2], src[-2]+src[3 ]));\
++        OP(dst[1], H8_FILTER(src[1]+src[2], src[0 ]+src[3], src[-1]+src[4 ]));\
++        OP(dst[2], H8_FILTER(src[2]+src[3], src[1 ]+src[4], src[0 ]+src[5 ]));\
++        OP(dst[3], H8_FILTER(src[3]+src[4], src[2 ]+src[5], src[1 ]+src[6 ]));\
++        OP(dst[4], H8_FILTER(src[4]+src[5], src[3 ]+src[6], src[2 ]+src[7 ]));\
++        OP(dst[5], H8_FILTER(src[5]+src[6], src[4 ]+src[7], src[3 ]+src[8 ]));\
++        OP(dst[6], H8_FILTER(src[6]+src[7], src[5 ]+src[8], src[4 ]+src[9 ]));\
++        OP(dst[7], H8_FILTER(src[7]+src[8], src[6 ]+src[9], src[5 ]+src[10]));\
+         dst+=dstStride;\
+         src+=srcStride;\
+     }\
+@@ -209,14 +210,14 @@ static void FUNC(OPNAME ## h264_qpel8_v_lowpass)(uint8_t *_dst, const uint8_t *r
+         const int src8= src[8 *srcStride];\
+         const int src9= src[9 *srcStride];\
+         const int src10=src[10*srcStride];\
+-        OP(dst[0*dstStride], (src0+src1)*20 - (srcA+src2)*5 + (srcB+src3));\
+-        OP(dst[1*dstStride], (src1+src2)*20 - (src0+src3)*5 + (srcA+src4));\
+-        OP(dst[2*dstStride], (src2+src3)*20 - (src1+src4)*5 + (src0+src5));\
+-        OP(dst[3*dstStride], (src3+src4)*20 - (src2+src5)*5 + (src1+src6));\
+-        OP(dst[4*dstStride], (src4+src5)*20 - (src3+src6)*5 + (src2+src7));\
+-        OP(dst[5*dstStride], (src5+src6)*20 - (src4+src7)*5 + (src3+src8));\
+-        OP(dst[6*dstStride], (src6+src7)*20 - (src5+src8)*5 + (src4+src9));\
+-        OP(dst[7*dstStride], (src7+src8)*20 - (src6+src9)*5 + (src5+src10));\
++        OP(dst[0*dstStride], V8_FILTER(src0+src1, srcA+src2, srcB+src3));\
++        OP(dst[1*dstStride], V8_FILTER(src1+src2, src0+src3, srcA+src4));\
++        OP(dst[2*dstStride], V8_FILTER(src2+src3, src1+src4, src0+src5));\
++        OP(dst[3*dstStride], V8_FILTER(src3+src4, src2+src5, src1+src6));\
++        OP(dst[4*dstStride], V8_FILTER(src4+src5, src3+src6, src2+src7));\
++        OP(dst[5*dstStride], V8_FILTER(src5+src6, src4+src7, src3+src8));\
++        OP(dst[6*dstStride], V8_FILTER(src6+src7, src5+src8, src4+src9));\
++        OP(dst[7*dstStride], V8_FILTER(src7+src8, src6+src9, src5+src10));\
+         dst++;\
+         src++;\
+     }\
+@@ -474,11 +475,56 @@ static void FUNCC(OPNAME ## NAME ## _qpel ## SIZE ## _mc32)(uint8_t *dst, const
+ #endif
+ 
+ #ifndef SNOW
+-H264_LOWPASS(put_       , op_put, op2_put)
+-H264_LOWPASS(avg_       , op_avg, op2_avg)
++#define H264_H8_FILTER(center, near, far) ((center)*20 - (near)*5 + (far))
++#if defined(BENCH_FF_QPEL8_HORIZONTAL_FACTORED) && BIT_DEPTH == 8
++#define H264_PUT_H8_FILTER(center, near, far) ((4*(center) - (near))*5 + (far))
++#else
++#define H264_PUT_H8_FILTER H264_H8_FILTER
++#endif
++#define H264_V8_FILTER(center, near, far) ((center)*20 - (near)*5 + (far))
++#if defined(BENCH_FF_QPEL8_VERTICAL_FACTORED) && BIT_DEPTH == 8
++#define H264_PUT_V8_FILTER(center, near, far) ((4*(center) - (near))*5 + (far))
++#else
++#define H264_PUT_V8_FILTER H264_V8_FILTER
++#endif
++#if defined(BENCH_FF_QPEL4_HORIZONTAL_FACTORED) && BIT_DEPTH == 8
++#define H264_PUT_H4_FILTER(center, near, far) ((4*(center) - (near))*5 + (far))
++#else
++#define H264_PUT_H4_FILTER H264_H8_FILTER
++#endif
++#if defined(BENCH_FF_QPEL4_VERTICAL_FACTORED) && BIT_DEPTH == 8
++#define H264_PUT_V4_FILTER(center, near, far) ((4*(center) - (near))*5 + (far))
++#else
++#define H264_PUT_V4_FILTER H264_V8_FILTER
++#endif
++H264_LOWPASS(put_       , op_put, op2_put, H264_PUT_H8_FILTER, H264_PUT_V8_FILTER, H264_PUT_H4_FILTER, H264_PUT_V4_FILTER)
++H264_LOWPASS(avg_       , op_avg, op2_avg, H264_H8_FILTER, H264_V8_FILTER, H264_H8_FILTER, H264_V8_FILTER)
++#undef H264_PUT_V4_FILTER
++#undef H264_PUT_H4_FILTER
++#undef H264_PUT_H8_FILTER
++#undef H264_H8_FILTER
++#undef H264_PUT_V8_FILTER
++#undef H264_V8_FILTER
+ H264_QPEL(put_, h264, 4)
+ H264_QPEL(put_, h264, 8)
++#if defined(BENCH_FF_QPEL16_FULLPEL_ROW_COPY) && BIT_DEPTH == 8
++H264_MC(put_, h264, 16)
++static void FUNCC2(put_h264_qpel16_mc00)(uint8_t *dst, const uint8_t *restrict src,
++                                          ptrdiff_t stride)
++{
++#ifdef BENCH_FF_QPEL16_FULLPEL_ROW_PAIR
++    for (int row = 0; row < 16; row += 2) {
++        __builtin_memcpy(dst + row * stride, src + row * stride, 16);
++        __builtin_memcpy(dst + (row + 1) * stride, src + (row + 1) * stride, 16);
++    }
++#else
++    for (int row = 0; row < 16; row++)
++        __builtin_memcpy(dst + row * stride, src + row * stride, 16);
++#endif
++}
++#else
+ H264_QPEL(put_, h264, 16)
++#endif
+ H264_QPEL(avg_, h264, 4)
+ H264_QPEL(avg_, h264, 8)
+ H264_QPEL(avg_, h264, 16)

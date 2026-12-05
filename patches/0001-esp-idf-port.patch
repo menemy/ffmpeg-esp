@@ -1,0 +1,164 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/configure
++++ b/configure
+@@ -1,4 +1,5 @@
+ #!/bin/sh
++# Modified by the ffmpeg-esp port on 2026-12-05.
+ #
+ # FFmpeg configure script
+ #
+@@ -6880,6 +6881,11 @@ check_func_headers malloc.h _aligned_malloc     && enable aligned_malloc
+ check_func  ${malloc_prefix}memalign            && enable memalign
+ check_func  ${malloc_prefix}posix_memalign      && enable posix_memalign
+ 
++# The benchmark adapter provides these wrappers at final link.
++if test "$malloc_prefix" = bench_ff_; then
++    check_func posix_memalign && enable posix_memalign
++fi
++
+ check_func  access
+ check_func_headers stdlib.h arc4random_buf
+ check_lib   clock_gettime time.h clock_gettime || check_lib clock_gettime time.h clock_gettime -lrt
+@@ -6993,6 +6999,13 @@ for LATOMIC in "-latomic" ""; do
+         $LATOMIC && eval stdatomic_extralibs="\$LATOMIC" && break
+ done
+ 
++# IDF on Xtensa supplies the C11 atomic helpers when the application links.
++# Its bare configure executable cannot link IDF component archives yet.
++if disabled stdatomic && test "${BENCH_FF_IDF_ATOMICS:-0}" = 1; then
++    check_cc stdatomic stdatomic.h \
++        "atomic_int foo, bar = -1; atomic_store(&foo, 0); foo += bar"
++fi
++
+ check_lib advapi32 "windows.h"            RegCloseKey          -ladvapi32
+ check_lib bcrypt   "windows.h bcrypt.h"   BCryptGenRandom      -lbcrypt &&
+     check_cpp_condition bcrypt bcrypt.h "defined BCRYPT_RNG_ALGORITHM"
+--- a/libavcodec/msmpeg4dec.c
++++ b/libavcodec/msmpeg4dec.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * MSMPEG4 backend for encoder and decoder
+  * Copyright (c) 2001 Fabrice Bellard
+@@ -49,7 +50,7 @@
+ static const VLCElem *mv_tables[2];
+ 
+ static inline int msmpeg4v1_pred_dc(H263DecContext *const h, int n,
+-                                    int32_t **dc_val_ptr)
++                                    int **dc_val_ptr)
+ {
+     int i;
+ 
+@@ -587,7 +588,7 @@ static int msmpeg4_decode_dc(MSMP4DecContext *const ms, int n, int *dir_ptr)
+     }
+ 
+     if (h->c.msmpeg4_version == MSMP4_V1) {
+-        int32_t *dc_val;
++        int *dc_val;
+         pred = msmpeg4v1_pred_dc(h, n, &dc_val);
+         level += pred;
+ 
+--- a/libavcodec/pthread.c
++++ b/libavcodec/pthread.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * Copyright (c) 2004 Roman Shaposhnik
+  * Copyright (c) 2008 Alexander Strange (astrange@ithinksw.com)
+@@ -71,6 +72,10 @@ static av_cold void validate_thread_parameters(AVCodecContext *avctx)
+ 
+ av_cold int ff_thread_init(AVCodecContext *avctx)
+ {
++#ifdef FFMPEG_ESP_MAX_THREADS
++    if (!avctx->thread_count || avctx->thread_count > FFMPEG_ESP_MAX_THREADS)
++        avctx->thread_count = FFMPEG_ESP_MAX_THREADS;
++#endif
+     validate_thread_parameters(avctx);
+ 
+     if (avctx->active_thread_type&FF_THREAD_SLICE)
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * This file is part of FFmpeg.
+  *
+@@ -46,6 +47,9 @@
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/thread.h"
++#ifdef BENCH_FF_PIN_WORKERS
++#include "bench_ff_worker.h"
++#endif
+ 
+ enum {
+     /// Set when the thread is awaiting a packet.
+@@ -918,7 +922,11 @@ static av_cold int init_thread(PerThreadContext *p, int *threads_to_free,
+ 
+     atomic_init(&p->debug_threads, (copy->debug & FF_DEBUG_THREADS) != 0);
+ 
++#ifdef BENCH_FF_PIN_WORKERS
++    err = AVERROR(bench_ff_create_worker(&p->thread, frame_worker_thread, p, p - fctx->threads));
++#else
+     err = AVERROR(pthread_create(&p->thread, NULL, frame_worker_thread, p));
++#endif
+     if (err < 0)
+         return err;
+     p->thread_init = INITIALIZED;
+--- a/libavutil/slicethread.c
++++ b/libavutil/slicethread.c
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * This file is part of FFmpeg.
+  *
+@@ -23,6 +24,9 @@
+ #include "mem.h"
+ #include "thread.h"
+ #include "avassert.h"
++#ifdef BENCH_FF_PIN_WORKERS
++#include "bench_ff_worker.h"
++#endif
+ 
+ #define MAX_AUTO_THREADS 16
+ 
+@@ -186,7 +190,12 @@ int avpriv_slicethread_create2(AVSliceThread **pctx, void *priv,
+         pthread_mutex_lock(&w->mutex);
+         w->done = 0;
+ 
+-        if (ret = pthread_create(&w->thread, NULL, thread_worker, w)) {
++#ifdef BENCH_FF_PIN_WORKERS
++        ret = bench_ff_create_worker(&w->thread, thread_worker, w, main_func ? i : -1);
++#else
++        ret = pthread_create(&w->thread, NULL, thread_worker, w);
++#endif
++        if (ret) {
+             ctx->nb_threads = main_func ? i : i + 1;
+             pthread_mutex_unlock(&w->mutex);
+             pthread_cond_destroy(&w->cond);
+--- a/libavutil/thread.h
++++ b/libavutil/thread.h
+@@ -1,3 +1,4 @@
++/* Modified by the ffmpeg-esp port on 2026-12-05. */
+ /*
+  * This file is part of FFmpeg.
+  *
+@@ -174,10 +175,17 @@ static inline int strict_pthread_once(pthread_once_t *once_control, void (*init_
+ #define ff_cond_wait      pthread_cond_wait
+ #define ff_cond_timedwait pthread_cond_timedwait
+ 
++#if defined(FFMPEG_ESP_ONCE) || defined(ESP_PLATFORM)
++#include "esp_once.h"
++#define AVOnce EspOnce
++#define AV_ONCE_INIT ESP_ONCE_INIT
++#define ff_thread_once esp_thread_once
++#else
+ #define AVOnce pthread_once_t
+ #define AV_ONCE_INIT PTHREAD_ONCE_INIT
+ 
+ #define ff_thread_once(control, routine) pthread_once(control, routine)
++#endif
+ 
+ #else
+ 
